@@ -40,7 +40,7 @@ fn reordered_sample_holds_its_scheduling_credit() -> CacheResult<()> {
         ShardCompression::None,
     )?;
     let mut pipeline = SampleWritePipeline::new(
-        config.pool.clone(),
+        Arc::clone(&config.pool),
         builder,
         WriteProgress::new(false, "test", None),
         "test".to_string(),
@@ -63,7 +63,7 @@ fn reordered_sample_holds_its_scheduling_credit() -> CacheResult<()> {
     assert!(pipeline.pending.is_empty());
     assert_eq!(pipeline.in_flight, 0);
     pipeline.builder.finish()?;
-    let cache = load_cache(path, true, 0)?;
+    let cache = load_cache(&path, true, 0)?;
     assert_eq!(cache.sample_count(), 2);
     let mut readers = crate::storage::ShardReaderCache::new();
     for sequence in 0..2 {
@@ -115,7 +115,7 @@ fn publication_sync_failures_retain_completed_cache() -> CacheResult<()> {
         if fail_at != Some(0) {
             assert_eq!(synced.get(1).map(PathBuf::as_path), destination.parent());
         }
-        assert_eq!(load_cache(destination, true, 0)?.sample_count(), 1);
+        assert_eq!(load_cache(&destination, true, 0)?.sample_count(), 1);
     }
     Ok(())
 }

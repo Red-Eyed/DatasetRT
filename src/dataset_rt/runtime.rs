@@ -154,10 +154,10 @@ impl RuntimeIterator {
                 "reader scheduling: missing planned sample at sequence {sequence}"
             ))
         })?;
-        let caches = self.caches.clone();
-        let cache_offsets = self.cache_offsets.clone();
+        let caches = Arc::clone(&self.caches);
+        let cache_offsets = Arc::clone(&self.cache_offsets);
         let output_sender = self.output_sender.clone();
-        let cancelled = self.cancelled.clone();
+        let cancelled = Arc::clone(&self.cancelled);
 
         self.pool.submit(output_sender, move || {
             if cancelled.load(Ordering::Acquire) {

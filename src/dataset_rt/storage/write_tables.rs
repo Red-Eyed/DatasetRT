@@ -104,7 +104,7 @@ impl CacheTablesWriter {
     }
 
     /// Append the index immediately; bound retained rows by count and owned cell bytes.
-    pub fn push(&mut self, entry: IndexEntry, row: Vec<MetadataValue>) -> CacheResult<()> {
+    pub fn push(&mut self, entry: &IndexEntry, row: Vec<MetadataValue>) -> CacheResult<()> {
         let row_bytes = metadata_row_bytes(&row)?;
         if !self.rows.is_empty()
             && (self.rows.len() >= MAX_BATCH_ROWS
@@ -189,7 +189,7 @@ impl CacheTablesWriter {
                 .collect::<CacheResult<Vec<_>>>()?;
             let options = RecordBatchOptions::new().with_row_count(Some(self.rows.len()));
             let batch = RecordBatch::try_new_with_options(
-                self.metadata.schema().clone(),
+                Arc::clone(self.metadata.schema()),
                 columns,
                 &options,
             )?;
@@ -279,7 +279,7 @@ mod tests {
         let total = 10_000_u64;
         for sample in 0..total {
             writer.push(
-                IndexEntry {
+                &IndexEntry {
                     shard_id: 0,
                     offset: sample * 24,
                     byte_len: 24,
@@ -324,12 +324,9 @@ mod tests {
             offset: 0,
             byte_len: 1,
         };
+        writer.push(&entry, vec![MetadataValue::String("small".to_string())])?;
         writer.push(
-            entry.clone(),
-            vec![MetadataValue::String("small".to_string())],
-        )?;
-        writer.push(
-            entry,
+            &entry,
             vec![MetadataValue::String("x".repeat(MAX_BATCH_BYTES + 1))],
         )?;
         assert!(writer.rows.is_empty());
@@ -361,7 +358,7 @@ mod tests {
             .is_err());
         for sample in 0..MAX_BATCH_ROWS + 1 {
             writer.push(
-                IndexEntry {
+                &IndexEntry {
                     shard_id: 0,
                     offset: sample as u64,
                     byte_len: 1,

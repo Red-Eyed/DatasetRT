@@ -144,7 +144,7 @@ fn failed_manifest_creation_has_context() -> CacheResult<()> {
     assert!(error
         .to_string()
         .contains(&path.join("manifest.json").display().to_string()));
-    assert!(load_cache(path, false, 0).is_err());
+    assert!(load_cache(&path, false, 0).is_err());
     Ok(())
 }
 
@@ -156,7 +156,7 @@ fn streamed_cache_is_deterministic_and_valid() -> CacheResult<()> {
     let second = directory.path().join("second");
     for path in [&first, &second] {
         completed_cache(path.clone())?;
-        let cache = load_cache(path.clone(), true, 0)?;
+        let cache = load_cache(path, true, 0)?;
         assert_eq!(cache.sample_count(), 1);
         let sample = cache.read_sample_with_cache(0, &mut ShardReaderCache::new())?;
         assert_eq!(sample.data, b"payload");
@@ -192,7 +192,7 @@ fn payload_only_metadata_is_lazy_and_worker_bounded() -> CacheResult<()> {
             )?;
         }
         builder.finish()?;
-        let cache = load_cache(path, false, 0)?;
+        let cache = load_cache(&path, false, 0)?;
         assert!(cache.metadata_index.get().is_none());
         caches.push(cache);
     }
@@ -219,7 +219,7 @@ fn payload_only_metadata_is_lazy_and_worker_bounded() -> CacheResult<()> {
     }
     let first = caches.first().ok_or(CacheError::WorkerFailed)?;
     first.read_sample_with_cache(0, &mut readers)?;
-    let reopened = load_cache(first.path.clone(), false, 0)?;
+    let reopened = load_cache(&first.path, false, 0)?;
     reopened.read_sample_with_cache(0, &mut readers)?;
     assert!(Arc::ptr_eq(
         &readers
@@ -232,7 +232,7 @@ fn payload_only_metadata_is_lazy_and_worker_bounded() -> CacheResult<()> {
             .get()
             .ok_or(CacheError::WorkerFailed)?
     ));
-    let validated = load_cache(directory.path().join("first"), true, 0)?;
+    let validated = load_cache(&directory.path().join("first"), true, 0)?;
     assert!(validated
         .metadata_rows
         .lock()
@@ -246,7 +246,7 @@ fn payload_only_metadata_is_lazy_and_worker_bounded() -> CacheResult<()> {
 fn existing_v4_codecs_remain_readable() -> CacheResult<()> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format-v4");
     for name in ["plain", "lz4", "zstd"] {
-        let cache = load_cache(directory.join(name), true, 0)?;
+        let cache = load_cache(&directory.join(name), true, 0)?;
         assert!(matches!(cache.manifest, Manifest::V4(_)));
         for (row, expected) in [b"alpha".as_slice(), b"beta".as_slice()]
             .into_iter()

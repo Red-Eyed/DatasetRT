@@ -2,6 +2,21 @@
 
 All notable changes to DatasetRT are documented here.
 
+## 0.5.14
+
+### Performance
+
+- Avoid an intermediate Python buffer copy when writing `bytes` payloads.
+  Preserve owned snapshots for mutable buffers and memoryviews.
+- Remove metadata key and value clones when encoding legacy records, and move
+  parsed metadata values into decoded rows instead of cloning them.
+
+### Developers
+
+- Deny redundant clones, unnecessary owned conversions, and unnecessary
+  pass-by-value parameters in Clippy. Borrow read-only inputs and make shared
+  `Arc` ownership explicit across the native runtime.
+
 ## 0.5.13
 
 ### Bug Fixes

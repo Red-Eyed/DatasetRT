@@ -27,10 +27,10 @@ use pyo3::prelude::*;
 
 #[pyfunction]
 fn write_cache(
-    runtime: PyRef<'_, PyDatasetRuntime>,
-    sources: Bound<'_, PyAny>,
+    runtime: &PyDatasetRuntime,
+    sources: &Bound<'_, PyAny>,
     base_cache_dir: String,
-    writer_config: Bound<'_, PyAny>,
+    writer_config: &Bound<'_, PyAny>,
     reuse_existing: bool,
 ) -> PyResult<Vec<(String, String, String)>> {
     writer::write_cache(

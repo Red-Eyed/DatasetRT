@@ -48,7 +48,7 @@ pub(super) fn write_source_list(
     sources: &Bound<'_, PyList>,
     base_cache_dir: &Path,
     config: &WriterConfig,
-    profiler: WriterProfiler,
+    profiler: &WriterProfiler,
 ) -> CacheResult<Vec<CacheWriteRecord>> {
     ensure_unique_source_paths(sources, base_cache_dir)?;
 
@@ -56,13 +56,12 @@ pub(super) fn write_source_list(
     let committer =
         PipelineCommitter::new(config.clone(), progress, sources.len(), profiler.clone());
     let mut pipeline = SourceListWritePipeline::new(
-        config.pool.clone(),
+        Arc::clone(&config.pool),
         committer,
         config.prefetch_size,
         config.num_workers,
     )?;
-    if let Err(error) =
-        ingest_source_list(sources, base_cache_dir, config, &mut pipeline, &profiler)
+    if let Err(error) = ingest_source_list(sources, base_cache_dir, config, &mut pipeline, profiler)
     {
         pipeline.finish_incomplete();
         return Err(error);
@@ -103,9 +102,12 @@ fn ingest_source_list(
     let mut ingress = PipelineIngress::new(pipeline);
 
     for (index, source) in sources.iter().enumerate() {
-        source.py().check_signals().map_err(py_error)?;
+        source
+            .py()
+            .check_signals()
+            .map_err(|error| py_error(&error))?;
         ingest_one_source(
-            source,
+            &source,
             base_cache_dir,
             index,
             config,
@@ -118,14 +120,14 @@ fn ingest_source_list(
 }
 
 fn ingest_one_source(
-    source: Bound<'_, PyAny>,
+    source: &Bound<'_, PyAny>,
     base_cache_dir: &Path,
     source_index: usize,
     config: &WriterConfig,
     ingress: &mut PipelineIngress<'_>,
     profiler: &WriterProfiler,
 ) -> CacheResult<()> {
-    let source_name = match extract_source_name(&source) {
+    let source_name = match extract_source_name(source) {
         Ok(source_name) => source_name,
         Err(CacheError::KeyboardInterrupt(message)) => {
             return Err(CacheError::KeyboardInterrupt(message));
@@ -136,19 +138,19 @@ fn ingest_one_source(
         Err(error) => {
             return ingress.send_source_result(
                 source_index,
-                error_write_result(source_label(source_index), error),
+                error_write_result(source_label(source_index), &error),
             );
         }
     };
 
     let cache_path = cache_path_for_source(base_cache_dir, &source_name, source_index);
     if config.reuse_existing && cache_path.exists() {
-        return send_existing_cache_result(ingress, config, source_index, source_name, cache_path);
+        return send_existing_cache_result(ingress, config, source_index, source_name, &cache_path);
     }
 
     let temp_path = super::temp_cache_path_for_source(base_cache_dir, &source_name, source_index);
     if let Err(error) = prepare_cache_paths(&cache_path, &temp_path) {
-        return ingress.send_source_result(source_index, error_write_result(source_name, error));
+        return ingress.send_source_result(source_index, error_write_result(source_name, &error));
     }
 
     let start = SourceWriteStart {
@@ -159,7 +161,7 @@ fn ingest_one_source(
     };
     ingress.send_begin_source(start)?;
 
-    let iterator = match PyIterator::from_object(&source).map_err(py_error) {
+    let iterator = match PyIterator::from_object(source).map_err(|error| py_error(&error)) {
         Ok(iterator) => iterator,
         Err(CacheError::KeyboardInterrupt(message)) => {
             return Err(CacheError::KeyboardInterrupt(message));
@@ -183,7 +185,7 @@ fn send_existing_cache_result(
     config: &WriterConfig,
     source_index: usize,
     source_name: String,
-    cache_path: PathBuf,
+    cache_path: &Path,
 ) -> CacheResult<()> {
     let result = existing_cache_result(config, source_name, cache_path);
     ingress.send_source_result(source_index, result)
@@ -192,15 +194,15 @@ fn send_existing_cache_result(
 fn existing_cache_result(
     config: &WriterConfig,
     source_name: String,
-    cache_path: PathBuf,
+    cache_path: &Path,
 ) -> CacheWriteRecord {
     if !config.validate_cache {
         return success_write_result(source_name, cache_path);
     }
 
-    match load_cache(cache_path.clone(), true, 0) {
+    match load_cache(cache_path, true, 0) {
         Ok(_) => success_write_result(source_name, cache_path),
-        Err(error) => error_write_result(source_name, error),
+        Err(error) => error_write_result(source_name, &error),
     }
 }
 
@@ -211,7 +213,10 @@ fn ingest_source_samples(
     profiler: &WriterProfiler,
 ) -> CacheResult<()> {
     loop {
-        iterator.py().check_signals().map_err(py_error)?;
+        iterator
+            .py()
+            .check_signals()
+            .map_err(|error| py_error(&error))?;
         let next_started_at = std::time::Instant::now();
         let Some(item) = iterator.next() else {
             profiler.record(
@@ -228,7 +233,7 @@ fn ingest_source_samples(
         );
         let extract_started_at = std::time::Instant::now();
         let input = item
-            .map_err(py_error)
+            .map_err(|error| py_error(&error))
             .and_then(|item| extract_cache_input(&item))?;
         profiler.record_bytes(
             source_name,
@@ -624,7 +629,7 @@ impl ActiveSourceWrite {
                 return self.error_result();
             }
         };
-        record_finish_stats(&self.profiler, &self.start.source_name, finish_stats);
+        record_finish_stats(&self.profiler, &self.start.source_name, &finish_stats);
         self.progress.finish();
 
         let publish_started_at = std::time::Instant::now();
@@ -643,7 +648,7 @@ impl ActiveSourceWrite {
             publish_started_at.elapsed(),
         );
 
-        success_write_result(self.start.source_name, self.start.cache_path)
+        success_write_result(self.start.source_name, &self.start.cache_path)
     }
 
     fn error_result(mut self) -> CacheWriteRecord {
@@ -810,7 +815,7 @@ mod tests {
             profiler,
         );
         let mut pipeline = SourceListWritePipeline::new(
-            config.pool.clone(),
+            Arc::clone(&config.pool),
             committer,
             config.prefetch_size,
             config.num_workers,

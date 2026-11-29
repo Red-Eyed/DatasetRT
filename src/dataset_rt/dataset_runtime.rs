@@ -24,7 +24,7 @@ impl PyDatasetRuntime {
 impl PyDatasetRuntime {
     /// Share the runtime-owned worker pool with one reader or writer operation.
     pub fn pool(&self) -> Arc<WorkerPool> {
-        self.pool.clone()
+        Arc::clone(&self.pool)
     }
 
     /// Return the fixed worker count used for operation-local task windows.

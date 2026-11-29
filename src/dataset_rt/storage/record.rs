@@ -213,10 +213,10 @@ fn split_sample_record<'a>(
 }
 
 /// Preserve historical key ordering and reject row/schema length drift.
-fn metadata_row_to_object(
-    schema: &[MetadataField],
-    row: &[MetadataValue],
-) -> CacheResult<BTreeMap<String, MetadataValue>> {
+fn metadata_row_to_object<'a>(
+    schema: &'a [MetadataField],
+    row: &'a [MetadataValue],
+) -> CacheResult<BTreeMap<&'a str, &'a MetadataValue>> {
     if row.len() != schema.len() {
         return Err(CacheError::InvalidInput(
             "metadata row length does not match schema".to_string(),
@@ -226,14 +226,14 @@ fn metadata_row_to_object(
     schema
         .iter()
         .zip(row.iter())
-        .map(|(field, value)| Ok((field.name.clone(), value.clone())))
+        .map(|(field, value)| Ok((field.name.as_str(), value)))
         .collect()
 }
 
 /// Restore manifest column order while rejecting missing or mistyped embedded fields.
 fn metadata_object_to_row(
     schema: &[MetadataField],
-    metadata: BTreeMap<String, MetadataValue>,
+    mut metadata: BTreeMap<String, MetadataValue>,
 ) -> CacheResult<Vec<MetadataValue>> {
     if metadata.len() != schema.len() {
         return Err(CacheError::InvalidCache(
@@ -243,8 +243,8 @@ fn metadata_object_to_row(
 
     schema
         .iter()
-        .map(|field| match metadata.get(&field.name) {
-            Some(value) if value.kind() == field.kind => Ok(value.clone()),
+        .map(|field| match metadata.remove(&field.name) {
+            Some(value) if value.kind() == field.kind => Ok(value),
             Some(value) => Err(CacheError::InvalidCache(format!(
                 "embedded metadata field '{}' expected {}, got {}",
                 field.name,
@@ -361,7 +361,7 @@ mod tests {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format-v4");
         for name in ["plain", "lz4", "zstd"] {
-            let cache = super::super::load_cache(root.join(name), true, 0)?;
+            let cache = super::super::load_cache(&root.join(name), true, 0)?;
             let entry = cache.index.get(0)?;
             let shard = cache
                 .manifest

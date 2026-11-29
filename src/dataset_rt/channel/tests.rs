@@ -107,7 +107,7 @@ fn last_sender_drop_wakes_all_receivers() -> CacheResult<()> {
     let mut consumers = Vec::new();
     for _ in 0..2 {
         let receiver = receiver.clone();
-        let ready = ready.clone();
+        let ready = Arc::clone(&ready);
         let finished = finished.clone();
         consumers.push(thread::spawn(move || {
             ready.wait();
@@ -211,7 +211,7 @@ fn queued_payloads_drop_outside_lock() -> CacheResult<()> {
     let (sender, receiver) = bounded(1)?;
     let (finished, finish) = mpsc::channel();
     sender.send(Payload {
-        channel: sender.owner.channel.clone(),
+        channel: Arc::clone(&sender.owner.channel),
         finished,
     })?;
     drop(receiver);

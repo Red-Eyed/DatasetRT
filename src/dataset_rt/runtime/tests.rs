@@ -98,7 +98,7 @@ fn delayed_first_completion_does_not_expand_window() -> CacheResult<()> {
             iterator.scheduled - iterator.emitted,
             iterator.pending.len()
         );
-        let cancelled = iterator.cancelled.clone();
+        let cancelled = Arc::clone(&iterator.cancelled);
         drop(iterator);
         assert!(cancelled.load(Ordering::Acquire));
     }

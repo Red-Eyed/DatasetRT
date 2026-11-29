@@ -32,12 +32,14 @@ pub struct ActiveMetadataTable {
     pub metadata: ArrowMetadata,
 }
 
+#[derive(Clone, Copy)]
 struct WeightUpdate {
     cache_id: u64,
     sample_id: u64,
     weight: f64,
 }
 
+#[derive(Clone, Copy)]
 enum WeightSlice {
     Uniform { len: usize },
 }
@@ -341,7 +343,7 @@ fn samples_metadata_batch(
     columns.extend(metadata_columns(metadata_batch, metadata_schema)?);
     columns.push(Arc::new(weight_array(weights)) as ArrayRef);
 
-    RecordBatch::try_new(arrow_schema.clone(), columns).map_err(CacheError::from)
+    RecordBatch::try_new(Arc::clone(arrow_schema), columns).map_err(CacheError::from)
 }
 
 /// Build the sample_id column for one metadata batch within a cache.
@@ -396,7 +398,7 @@ fn metadata_column(
     metadata_batch
         .columns()
         .get(column_index)
-        .cloned()
+        .map(Arc::clone)
         .ok_or_else(|| CacheError::InvalidCache("metadata column is out of range".to_string()))
 }
 
@@ -632,7 +634,7 @@ mod tests {
             )?;
         }
         builder.finish()?;
-        load_cache(path.to_path_buf(), true, 0)
+        load_cache(path, true, 0)
     }
 
     /// IPC and file snapshots retain identities, typed metadata, and explicit row selection.
@@ -667,8 +669,10 @@ mod tests {
             DataType::Int64,
             false,
         )]));
-        let batch =
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])?;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )?;
         for (batches, diagnostic) in [
             (
                 Vec::new(),
@@ -676,7 +680,7 @@ mod tests {
             ),
             (vec![batch], "samples metadata missing 'cache_id' column"),
         ] {
-            let ipc = write_metadata_ipc(&ArrowMetadata::new(schema.clone(), batches)?)?;
+            let ipc = write_metadata_ipc(&ArrowMetadata::new(Arc::clone(&schema), batches)?)?;
             let error = extract_metadata_ipc(&ipc, &[], &[], &HashMap::new(), &[])
                 .err()
                 .ok_or(CacheError::WorkerFailed)?;
@@ -711,8 +715,8 @@ mod tests {
             for weight in &weights {
                 let columns: Vec<ArrayRef> = vec![
                     Arc::new(UInt64Array::from(vec![loaded.cache_id.as_u64()])),
-                    identity.clone(),
-                    weight.clone(),
+                    Arc::clone(identity),
+                    Arc::clone(weight),
                 ];
                 let schema = Arc::new(Schema::new(
                     ["cache_id", "sample_id", "weight"]
@@ -721,7 +725,7 @@ mod tests {
                         .map(|(name, column)| Field::new(name, column.data_type().clone(), false))
                         .collect::<Vec<_>>(),
                 ));
-                let batch = RecordBatch::try_new(schema.clone(), columns)?;
+                let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
                 let ipc = write_metadata_ipc(&ArrowMetadata::new(schema, vec![batch])?)?;
                 let active = extract_metadata_ipc(&ipc, &caches, &[0], &lookup, &[])?;
                 assert_eq!(active.physical_indices.as_ref(), &[1]);

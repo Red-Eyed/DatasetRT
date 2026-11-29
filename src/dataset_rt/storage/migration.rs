@@ -279,7 +279,7 @@ mod tests {
         for position in 0..3 {
             let path = fixture.root.join(format!("cache-{position}"));
             copy_directory(&source, &path)?;
-            fixture.caches.push(load_cache(path, true, position)?);
+            fixture.caches.push(load_cache(&path, true, position)?);
         }
         Ok(fixture)
     }
@@ -338,7 +338,7 @@ mod tests {
                     );
                 }
                 for (position, cache) in fixture.caches.iter().enumerate() {
-                    let reopened = load_cache(cache.path.clone(), true, position)?;
+                    let reopened = load_cache(&cache.path, true, position)?;
                     assert_eq!(reopened.cache_id.as_u64(), position as u64);
                     assert_eq!(
                         matches!(reopened.manifest, Manifest::V3(_)),
@@ -403,7 +403,7 @@ mod tests {
         let mut caches = Vec::new();
         for position in 0..3 {
             caches.push(load_cache(
-                root.join(format!("cache-{position}")),
+                &root.join(format!("cache-{position}")),
                 true,
                 position,
             )?);
@@ -454,7 +454,7 @@ mod tests {
             paused?;
             let mut caches = Vec::new();
             for (position, cache) in fixture.caches.iter().enumerate() {
-                let reopened = load_cache(cache.path.clone(), true, position)?;
+                let reopened = load_cache(&cache.path, true, position)?;
                 assert_eq!(reopened.cache_id.as_u64(), position as u64);
                 assert_eq!(
                     matches!(reopened.manifest, Manifest::V3(_)),
@@ -466,7 +466,7 @@ mod tests {
                 .map_err(|error| CacheError::InvalidInput(error.message))?;
             assert_eq!(retry.len(), 3);
             for (position, cache) in caches.iter().enumerate() {
-                let reopened = load_cache(cache.path.clone(), true, position)?;
+                let reopened = load_cache(&cache.path, true, position)?;
                 assert!(matches!(reopened.manifest, Manifest::V3(_)));
                 assert_eq!(reopened.cache_id.as_u64(), position as u64);
             }

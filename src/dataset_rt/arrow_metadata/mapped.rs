@@ -57,7 +57,7 @@ impl MappedMetadataReader {
                 footer.schema().ok_or_else(invalid_footer)?,
             )))
         })?;
-        let mut decoder = FileDecoder::new(schema.clone(), footer.version());
+        let mut decoder = FileDecoder::new(Arc::clone(&schema), footer.version());
         for block in footer.dictionaries().iter().flatten() {
             native_result("metadata Arrow dictionary", || {
                 Ok(decoder.read_dictionary(block, &block_buffer(&buffer, block, footer_start)?)?)
@@ -132,7 +132,7 @@ impl Iterator for MappedMetadataReader {
 impl RecordBatchReader for MappedMetadataReader {
     /// Return the validated schema without reading record batches.
     fn schema(&self) -> SchemaRef {
-        self.schema.clone()
+        Arc::clone(&self.schema)
     }
 }
 
@@ -202,7 +202,7 @@ impl MappedMetadataIndex {
         let validated = self.validated.get(index).ok_or_else(invalid_footer)?;
         let buffer = block_buffer(&self.buffer, block, self.buffer.len())?;
         let batch = native_result("metadata Arrow random-access batch", || {
-            let mut decoder = FileDecoder::new(self.schema.clone(), self.version);
+            let mut decoder = FileDecoder::new(Arc::clone(&self.schema), self.version);
             if validated.load(Ordering::Acquire) {
                 // This exact block/schema has already passed the full Arrow decoder's
                 // validation. Its mapping is immutable for every subsequent decode.

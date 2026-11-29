@@ -6,7 +6,7 @@ use super::byte_buffer;
 use crate::types::{native_result, CacheError, CacheResult};
 
 /// Encode one complete record with an explicit content size and no codec-owned threads.
-pub(super) fn compress(data: Vec<u8>, level: i32) -> CacheResult<Vec<u8>> {
+pub(super) fn compress(data: &[u8], level: i32) -> CacheResult<Vec<u8>> {
     let capacity = zstd_safe::compress_bound(data.len());
     if capacity == 0 || capacity < data.len() {
         return Err(CacheError::InvalidInput(
@@ -18,7 +18,7 @@ pub(super) fn compress(data: Vec<u8>, level: i32) -> CacheResult<Vec<u8>> {
         let mut encoder = bulk::Compressor::new(level)?;
         encoder.set_parameter(zstd_safe::CParameter::ContentSizeFlag(true))?;
         encoder.set_parameter(zstd_safe::CParameter::ChecksumFlag(true))?;
-        Ok(encoder.compress_to_buffer(&data, output.as_mut_slice())?)
+        Ok(encoder.compress_to_buffer(data, output.as_mut_slice())?)
     })?;
     output.truncate(written);
     Ok(output)
@@ -86,7 +86,7 @@ mod tests {
                 (0..=255).collect(),
                 vec![42; 4096],
             ] {
-                let stored = compress(input.clone(), level)?;
+                let stored = compress(&input, level)?;
                 assert_eq!(decompress(&stored, input.len() as u64)?, input);
                 for end in 0..stored.len() {
                     assert!(decompress(
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn declared_sizes_are_validated_before_decode() -> CacheResult<()> {
         let input = vec![42; 40];
-        let stored = compress(input.clone(), 3)?;
+        let stored = compress(&input, 3)?;
         assert!(decompress(&stored, 39).is_err());
         let mut false_size = stored;
         let size_byte = false_size.get_mut(5).ok_or(CacheError::WorkerFailed)?;

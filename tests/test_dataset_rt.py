@@ -69,6 +69,43 @@ class FiveSource:
             yield CacheInput(str(index + 1).encode(), {"index": index, "split": "train"})
 
 
+class ReusedBufferSource:
+    """Reuse mutable storage so every submitted sample must own a snapshot."""
+
+    name = "reused-buffer"
+
+    def __init__(self, use_memoryview: bool) -> None:
+        """Select the buffer boundary exercised by the source."""
+        self.use_memoryview = use_memoryview
+
+    def __iter__(self) -> Iterator[CacheInput]:
+        """Mutate the prior payload before producing each subsequent sample."""
+        buffer = bytearray(b"zero")
+        payload = memoryview(buffer) if self.use_memoryview else buffer
+        for index, value in enumerate((b"zero", b"ones", b"twos")):
+            buffer[:] = value
+            yield CacheInput(payload, {"index": index})
+        buffer[:] = b"done"
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("use_memoryview", [False, True])
+def test_writer_snapshots_reused_buffers(
+    tmp_path: Path, parallel: bool, use_memoryview: bool
+) -> None:
+    """Queued writes retain payload bytes after the source mutates its buffer."""
+    source = ReusedBufferSource(use_memoryview)
+    results = RUNTIME.write_cache(
+        [source] if parallel else source,
+        tmp_path / "cache",
+        writer_config=WriterConfig(prefetch_size=2, shard_compression=NoCompression()),
+    )
+    dataset = RUNTIME.cached_dataset(
+        success_paths(results), reader_config=ReaderConfig(seed=17, shuffle=False)
+    )
+    assert [sample.data for sample in dataset] == [b"zero", b"ones", b"twos"]
+
+
 def success_paths(results: list[CacheWriteResult]) -> list[Path]:
     paths: list[Path] = []
     for result in results:

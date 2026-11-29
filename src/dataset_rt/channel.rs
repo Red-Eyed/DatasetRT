@@ -72,7 +72,7 @@ pub(crate) fn bounded<T>(capacity: usize) -> CacheResult<(Sender<T>, Receiver<T>
     Ok((
         Sender {
             owner: Arc::new(SenderOwner {
-                channel: channel.clone(),
+                channel: Arc::clone(&channel),
             }),
         },
         Receiver {
@@ -85,7 +85,7 @@ impl<T> Clone for Sender<T> {
     /// Share producer lifetime without requiring payloads to be cloneable.
     fn clone(&self) -> Self {
         Self {
-            owner: self.owner.clone(),
+            owner: Arc::clone(&self.owner),
         }
     }
 }
@@ -94,7 +94,7 @@ impl<T> Clone for Receiver<T> {
     /// Share consumer lifetime without allocating another queue.
     fn clone(&self) -> Self {
         Self {
-            owner: self.owner.clone(),
+            owner: Arc::clone(&self.owner),
         }
     }
 }

@@ -137,7 +137,7 @@ impl ArrowMetadata {
 }
 
 /// Accept one immutable uint64 selection buffer without copying mapped permutation positions.
-pub fn import_selection(capsule: Bound<'_, PyCapsule>) -> PyResult<UInt64Array> {
+pub fn import_selection(capsule: &Bound<'_, PyCapsule>) -> PyResult<UInt64Array> {
     let selection = import_table(capsule)?;
     let batch = selection
         .batches
@@ -158,7 +158,7 @@ pub fn import_selection(capsule: Bound<'_, PyCapsule>) -> PyResult<UInt64Array> 
 }
 
 /// Consume a fresh standard Arrow stream capsule; imported arrays retain producer owners.
-pub fn import_table(capsule: Bound<'_, PyCapsule>) -> PyResult<ArrowMetadata> {
+pub fn import_table(capsule: &Bound<'_, PyCapsule>) -> PyResult<ArrowMetadata> {
     let pointer = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
     if !pointer.cast::<FFI_ArrowArrayStream>().is_aligned() {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -240,6 +240,6 @@ impl MetadataReader {
 impl RecordBatchReader for MetadataReader {
     /// Preserve the original schema even for an empty stream.
     fn schema(&self) -> SchemaRef {
-        self.table.schema.clone()
+        Arc::clone(&self.table.schema)
     }
 }

@@ -84,7 +84,7 @@ impl PyCachedDataset {
 
     #[new]
     fn new(
-        runtime: PyRef<'_, PyDatasetRuntime>,
+        runtime: &PyDatasetRuntime,
         paths: Vec<String>,
         seed: u64,
         prefetch_size: usize,
@@ -135,7 +135,7 @@ impl PyCachedDataset {
                 CacheError::InvalidInput(message) => PyIndexError::new_err(message),
                 error => error.into_py_err(),
             })?;
-        sample_to_python(py, &self.inner.schema, sample)
+        sample_to_python(py, &self.inner.schema, &sample)
     }
 
     /// Return Arrow IPC metadata for the current active sample table.
@@ -153,9 +153,9 @@ impl PyCachedDataset {
     }
 
     /// Write an explicit immutable construction artifact without building whole-table IPC bytes.
-    fn export_metadata_arrow(&self, path: String) -> PyResult<usize> {
+    fn export_metadata_arrow(&self, path: &str) -> PyResult<usize> {
         self.inner
-            .export_metadata_arrow(std::path::Path::new(&path))
+            .export_metadata_arrow(std::path::Path::new(path))
             .map_err(CacheError::into_py_err)
     }
 
@@ -163,8 +163,8 @@ impl PyCachedDataset {
     #[pyo3(signature = (metadata, selection=None))]
     fn update_metadata_arrow(
         &self,
-        metadata: Bound<'_, PyCapsule>,
-        selection: Option<Bound<'_, PyCapsule>>,
+        metadata: &Bound<'_, PyCapsule>,
+        selection: Option<&Bound<'_, PyCapsule>>,
     ) -> PyResult<()> {
         let mut table = import_table(metadata)?;
         if let Some(selection) = selection {
@@ -196,7 +196,7 @@ impl PyCachedDataset {
     }
 
     /// Replace the active metadata table after Rust validates identities and weights.
-    fn update_metadata_ipc(&self, ipc: Bound<'_, PyBytes>) -> PyResult<()> {
+    fn update_metadata_ipc(&self, ipc: &Bound<'_, PyBytes>) -> PyResult<()> {
         let active = self
             .inner
             .extract_metadata_ipc(ipc.as_bytes())
@@ -213,7 +213,7 @@ impl PyCachedDataset {
     }
 
     /// Replace metadata using the compatibility native method name.
-    fn set_samples_metadata_ipc(&self, ipc: Bound<'_, PyBytes>) -> PyResult<()> {
+    fn set_samples_metadata_ipc(&self, ipc: &Bound<'_, PyBytes>) -> PyResult<()> {
         self.update_metadata_ipc(ipc)
     }
 
@@ -248,8 +248,8 @@ impl DatasetState {
 
     /// Schedule one bounded read on the runtime pool without changing mutable dataset state.
     fn get_item(&self, cache_id: u64, sample_id: u64) -> CacheResult<crate::types::LoadedSample> {
-        let caches = self.caches.clone();
-        let cache_lookup = self.cache_lookup.clone();
+        let caches = Arc::clone(&self.caches);
+        let cache_lookup = Arc::clone(&self.cache_lookup);
         let (sender, receiver) = bounded(1)?;
         self.pool.submit(sender, move || {
             load_sample_by_identity(caches.as_ref(), cache_lookup.as_ref(), cache_id, sample_id)
@@ -273,7 +273,7 @@ impl DatasetState {
         }
 
         let prefetch_size = PrefetchSize::new(prefetch_size)?;
-        let caches = load_caches(pool.clone(), paths, validate_cache, num_workers)?;
+        let caches = load_caches(&pool, paths, validate_cache, num_workers)?;
         let cache_lookup = cache_lookup(&caches)?;
         let schema = common_schema(&caches)?;
         let (cache_offsets, total_samples) = collect_cache_offsets(&caches)?;
@@ -307,9 +307,9 @@ impl DatasetState {
     fn start_iterator(&self) -> CacheResult<RuntimeIterator> {
         let plan = self.epoch_plan()?;
         RuntimeIterator::start(
-            self.pool.clone(),
-            self.caches.clone(),
-            self.cache_offsets.clone(),
+            Arc::clone(&self.pool),
+            Arc::clone(&self.caches),
+            Arc::clone(&self.cache_offsets),
             plan,
             self.prefetch_size,
             self.num_workers,
@@ -351,7 +351,7 @@ impl DatasetState {
                     start_draw,
                     epoch_len,
                 )?),
-                physical_indices: Some(active.physical_indices.clone()),
+                physical_indices: Some(Arc::clone(&active.physical_indices)),
             }),
         }?;
         guard.shuffled_draw_offset = next_draw;
@@ -434,7 +434,7 @@ fn active_len(active: &ActiveMetadata, total_samples: usize) -> usize {
 fn active_physical_indices(active: &ActiveMetadata) -> Option<Arc<Vec<usize>>> {
     match active {
         ActiveMetadata::Full => None,
-        ActiveMetadata::Table(active) => Some(active.physical_indices.clone()),
+        ActiveMetadata::Table(active) => Some(Arc::clone(&active.physical_indices)),
     }
 }
 
@@ -515,7 +515,7 @@ impl PyDatasetIterator {
             .lock()
             .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
         match guard.next() {
-            Some(Ok(sample)) => sample_to_python(py, &self.schema, sample).map(Some),
+            Some(Ok(sample)) => sample_to_python(py, &self.schema, &sample).map(Some),
             Some(Err(error)) => Err(error.into_py_err()),
             None => Ok(None),
         }
@@ -529,7 +529,7 @@ struct CacheLoadResult {
 
 /// Load cache directories with bounded concurrency while preserving constructor path order.
 fn load_caches(
-    pool: Arc<WorkerPool>,
+    pool: &WorkerPool,
     paths: Vec<String>,
     validate_cache: bool,
     num_workers: NumWorkers,
@@ -541,7 +541,7 @@ fn load_caches(
     let mut scheduled = 0_usize;
 
     while scheduled < parallelism {
-        submit_next_cache_load(&pool, &mut paths, &result_sender, validate_cache)?;
+        submit_next_cache_load(pool, &mut paths, &result_sender, validate_cache)?;
         scheduled += 1;
     }
 
@@ -551,7 +551,7 @@ fn load_caches(
             CacheError::WorkerFailed.context("cache-loading result channel disconnected")
         })??);
         if scheduled < total {
-            submit_next_cache_load(&pool, &mut paths, &result_sender, validate_cache)?;
+            submit_next_cache_load(pool, &mut paths, &result_sender, validate_cache)?;
             scheduled += 1;
         }
     }
@@ -572,7 +572,7 @@ fn submit_next_cache_load(
     let path = PathBuf::from(path);
     let result_sender = result_sender.clone();
     pool.submit(result_sender, move || {
-        let cache = load_cache(path, validate_cache, position)?;
+        let cache = load_cache(&path, validate_cache, position)?;
         Ok(CacheLoadResult { position, cache })
     })
 }
@@ -650,7 +650,7 @@ fn collect_cache_offsets(caches: &[LoadedCache]) -> CacheResult<(Vec<usize>, usi
 fn sample_to_python<'py>(
     py: Python<'py>,
     schema: &[MetadataField],
-    sample: crate::types::LoadedSample,
+    sample: &crate::types::LoadedSample,
 ) -> PyResult<PySampleTuple<'py>> {
     let metadata = metadata_to_dict(py, schema, &sample.metadata)?;
     Ok((

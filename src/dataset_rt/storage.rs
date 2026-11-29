@@ -337,7 +337,7 @@ impl CacheBuilder {
         self.tables
             .as_mut()
             .ok_or(CacheError::WorkerFailed)?
-            .push(entry, metadata_row)?;
+            .push(&entry, metadata_row)?;
         let disk_write = disk_started_at.elapsed();
         Ok(PushSampleStats {
             metadata_validate,
@@ -489,12 +489,8 @@ impl OpenShard {
 }
 
 /// Resolve legacy identity only at the loading boundary; v3 IDs come from disk.
-pub fn load_cache(
-    path: PathBuf,
-    validate_cache: bool,
-    position: usize,
-) -> CacheResult<LoadedCache> {
-    let path = std::path::absolute(&path).map_err(CacheError::from)?;
+pub fn load_cache(path: &Path, validate_cache: bool, position: usize) -> CacheResult<LoadedCache> {
+    let path = std::path::absolute(path).map_err(CacheError::from)?;
     load_cache_inner(path.clone(), validate_cache, position)
         .map_err(|error| error.context(format!("load cache '{}'", path.display())))
 }

@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use indicatif::MultiProgress;
 use pyo3::exceptions::{PyKeyboardInterrupt, PySystemExit};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyByteArrayMethods, PyDict, PyIterator, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyByteArray, PyByteArrayMethods, PyBytes, PyBytesMethods, PyDict, PyIterator, PyList, PyString,
+    PyTuple,
+};
 
 use crate::channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use crate::storage::{load_cache, sync_directory, CacheBuilder, FinishStats, PushSampleStats};
@@ -66,19 +69,19 @@ type CacheWriteRecord = (String, String, String);
 pub fn write_cache(
     pool: Arc<WorkerPool>,
     num_workers: NumWorkers,
-    sources: Bound<'_, PyAny>,
+    sources: &Bound<'_, PyAny>,
     base_cache_dir: String,
-    writer_config: Bound<'_, PyAny>,
+    writer_config: &Bound<'_, PyAny>,
     reuse_existing: bool,
 ) -> CacheResult<Vec<(String, String, String)>> {
-    let config = extract_writer_config(&writer_config, pool, num_workers, reuse_existing)?;
+    let config = extract_writer_config(writer_config, pool, num_workers, reuse_existing)?;
     let base_cache_dir = PathBuf::from(base_cache_dir);
     let profiler = WriterProfiler::new(&config.profiler);
 
     let result = if let Ok(source_list) = sources.cast::<PyList>() {
-        write_source_list(source_list, &base_cache_dir, &config, profiler.clone())
+        write_source_list(source_list, &base_cache_dir, &config, &profiler)
     } else {
-        write_one_source_result(sources, &base_cache_dir, 0, &config, None, profiler.clone())
+        write_one_source_result(sources, &base_cache_dir, 0, &config, None, &profiler)
             .map(|record| vec![record])
     };
 
@@ -86,14 +89,14 @@ pub fn write_cache(
 }
 
 fn write_one_source_result(
-    source: Bound<'_, PyAny>,
+    source: &Bound<'_, PyAny>,
     base_cache_dir: &Path,
     source_index: usize,
     config: &WriterConfig,
     multi_progress: Option<&MultiProgress>,
-    profiler: WriterProfiler,
+    profiler: &WriterProfiler,
 ) -> CacheResult<(String, String, String)> {
-    let source_name = match extract_source_name(&source) {
+    let source_name = match extract_source_name(source) {
         Ok(source_name) => source_name,
         // User interrupts are process-level control flow, not per-source data errors.
         Err(CacheError::KeyboardInterrupt(message)) => {
@@ -102,7 +105,7 @@ fn write_one_source_result(
         Err(CacheError::SystemExit(message)) => {
             return Err(CacheError::SystemExit(message));
         }
-        Err(error) => return Ok(error_write_result(source_label(source_index), error)),
+        Err(error) => return Ok(error_write_result(source_label(source_index), &error)),
     };
 
     match write_named_source(
@@ -114,27 +117,27 @@ fn write_one_source_result(
         multi_progress,
         profiler,
     ) {
-        Ok(path) => Ok(success_write_result(source_name, path)),
+        Ok(path) => Ok(success_write_result(source_name, &path)),
         // Preserve Ctrl-C/SystemExit so Python callers can stop the whole write immediately.
         Err(CacheError::KeyboardInterrupt(message)) => Err(CacheError::KeyboardInterrupt(message)),
         Err(CacheError::SystemExit(message)) => Err(CacheError::SystemExit(message)),
-        Err(error) => Ok(error_write_result(source_name, error)),
+        Err(error) => Ok(error_write_result(source_name, &error)),
     }
 }
 
 fn write_named_source(
-    source: Bound<'_, PyAny>,
+    source: &Bound<'_, PyAny>,
     base_cache_dir: &Path,
     source_index: usize,
     config: &WriterConfig,
     source_name: &str,
     multi_progress: Option<&MultiProgress>,
-    profiler: WriterProfiler,
+    profiler: &WriterProfiler,
 ) -> CacheResult<PathBuf> {
     let cache_path = cache_path_for_source(base_cache_dir, source_name, source_index);
     if config.reuse_existing && cache_path.exists() {
         if config.validate_cache {
-            load_cache(cache_path.clone(), true, 0)?;
+            load_cache(&cache_path, true, 0)?;
         }
         return Ok(cache_path);
     }
@@ -153,7 +156,7 @@ fn write_named_source(
             return Err(error);
         }
     };
-    let iterator = match PyIterator::from_object(&source).map_err(py_error) {
+    let iterator = match PyIterator::from_object(source).map_err(|error| py_error(&error)) {
         Ok(iterator) => iterator,
         Err(error) => {
             drop(builder);
@@ -167,7 +170,7 @@ fn write_named_source(
         source_name,
         config,
         multi_progress,
-        profiler.clone(),
+        profiler,
     ) {
         cleanup_temp_cache(&temp_path)?;
         return Err(error);
@@ -190,11 +193,11 @@ fn write_named_source(
     Ok(cache_path)
 }
 
-fn success_write_result(source_name: String, path: PathBuf) -> (String, String, String) {
-    ("success".to_string(), source_name, path_to_string(&path))
+fn success_write_result(source_name: String, path: &Path) -> (String, String, String) {
+    ("success".to_string(), source_name, path_to_string(path))
 }
 
-fn error_write_result(source_name: String, error: CacheError) -> (String, String, String) {
+fn error_write_result(source_name: String, error: &CacheError) -> (String, String, String) {
     error_write_message(source_name, error.to_string())
 }
 
@@ -229,11 +232,11 @@ fn write_with_pipeline(
     source_name: &str,
     config: &WriterConfig,
     multi_progress: Option<&MultiProgress>,
-    profiler: WriterProfiler,
+    profiler: &WriterProfiler,
 ) -> CacheResult<()> {
     let progress = WriteProgress::new(config.show_progress, source_name, multi_progress);
     let mut pipeline = SampleWritePipeline::new(
-        config.pool.clone(),
+        Arc::clone(&config.pool),
         builder,
         progress,
         source_name.to_string(),
@@ -241,7 +244,7 @@ fn write_with_pipeline(
         config.prefetch_size,
         config.num_workers,
     )?;
-    ingest_python_samples(iterator, &mut pipeline, source_name, &profiler)?;
+    ingest_python_samples(iterator, &mut pipeline, source_name, profiler)?;
     pipeline.finish()
 }
 
@@ -254,7 +257,10 @@ fn ingest_python_samples(
     let mut sequence = 0_u64;
     loop {
         // Rust can spend a long time ingesting samples; poll Python signals explicitly.
-        iterator.py().check_signals().map_err(py_error)?;
+        iterator
+            .py()
+            .check_signals()
+            .map_err(|error| py_error(&error))?;
         let next_started_at = Instant::now();
         let Some(item) = iterator.next() else {
             profiler.record(
@@ -272,7 +278,7 @@ fn ingest_python_samples(
         let current_sequence = sequence;
         let extract_started_at = Instant::now();
         let item = item
-            .map_err(py_error)
+            .map_err(|error| py_error(&error))
             .and_then(|item| extract_cache_input(&item))?;
         profiler.record_bytes(
             source_name,
@@ -322,7 +328,7 @@ fn record_push_sample_stats(profiler: &WriterProfiler, source_name: &str, stats:
     );
 }
 
-fn record_finish_stats(profiler: &WriterProfiler, source_name: &str, stats: FinishStats) {
+fn record_finish_stats(profiler: &WriterProfiler, source_name: &str, stats: &FinishStats) {
     profiler.record(source_name, ProfileStage::ShardFlush, stats.shard_flush);
     profiler.record(source_name, ProfileStage::FinishMetadata, stats.metadata);
     profiler.record(source_name, ProfileStage::FinishIndex, stats.index);
@@ -414,7 +420,7 @@ impl SampleWritePipeline {
                 .context("writer finish: ordered results remain after all jobs completed"));
         }
         let (_, stats) = self.builder.finish()?;
-        record_finish_stats(&self.profiler, &self.source_name, stats);
+        record_finish_stats(&self.profiler, &self.source_name, &stats);
         self.progress.finish();
         Ok(())
     }
@@ -456,7 +462,7 @@ fn receive_worker_result<T>(receiver: &Receiver<CacheResult<T>>) -> CacheResult<
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(result) => return result,
             Err(RecvTimeoutError::Timeout) => {
-                Python::attach(|py| py.check_signals()).map_err(py_error)?;
+                Python::attach(|py| py.check_signals()).map_err(|error| py_error(&error))?;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(CacheError::WorkerFailed
@@ -501,25 +507,27 @@ fn extract_writer_config(
 ) -> CacheResult<WriterConfig> {
     let max_shard_bytes = value
         .getattr("max_shard_bytes")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<u64>()
-        .map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
     let prefetch_size = value
         .getattr("prefetch_size")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<usize>()
-        .map_err(py_error)?;
-    let shard_compression = value.getattr("shard_compression").map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
+    let shard_compression = value
+        .getattr("shard_compression")
+        .map_err(|error| py_error(&error))?;
     let show_progress = value
         .getattr("show_progress")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<bool>()
-        .map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
     let validate_cache = value
         .getattr("validate_cache")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<bool>()
-        .map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
 
     Ok(WriterConfig {
         pool,
@@ -541,16 +549,16 @@ fn extract_writer_profiler_config(value: &Bound<'_, PyAny>) -> CacheResult<Write
     };
     let enabled = profiler
         .getattr("enabled")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<bool>()
-        .map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
     let path = profiler
         .getattr("path")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .str()
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .to_str()
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .to_string();
     Ok(WriterProfilerConfig {
         enabled,
@@ -561,42 +569,42 @@ fn extract_writer_profiler_config(value: &Bound<'_, PyAny>) -> CacheResult<Write
 fn extract_shard_compression(value: &Bound<'_, PyAny>) -> CacheResult<ShardCompression> {
     let algo = value
         .getattr("algo")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<String>()
-        .map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
     let algo = CompressionAlgo::from_name(&algo)?;
     match value.getattr("mode") {
         Ok(mode) => {
-            let mode = mode.extract::<String>().map_err(py_error)?;
+            let mode = mode.extract::<String>().map_err(|error| py_error(&error))?;
             match (algo, mode.as_str()) {
                 (CompressionAlgo::None, "none") => Ok(ShardCompression::None),
                 (CompressionAlgo::Brotli, "brotli") => ShardCompression::brotli(
                     value
                         .getattr("level")
-                        .map_err(py_error)?
+                        .map_err(|error| py_error(&error))?
                         .extract::<i32>()
-                        .map_err(py_error)?,
+                        .map_err(|error| py_error(&error))?,
                 ),
                 (CompressionAlgo::Zstd, "zstd") => ShardCompression::zstd(
                     value
                         .getattr("level")
-                        .map_err(py_error)?
+                        .map_err(|error| py_error(&error))?
                         .extract::<i32>()
-                        .map_err(py_error)?,
+                        .map_err(|error| py_error(&error))?,
                 ),
                 (CompressionAlgo::Lz4, "fast") => ShardCompression::fast(
                     value
                         .getattr("acceleration")
-                        .map_err(py_error)?
+                        .map_err(|error| py_error(&error))?
                         .extract::<i32>()
-                        .map_err(py_error)?,
+                        .map_err(|error| py_error(&error))?,
                 ),
                 (CompressionAlgo::Lz4, "hc") => ShardCompression::hc(
                     value
                         .getattr("level")
-                        .map_err(py_error)?
+                        .map_err(|error| py_error(&error))?
                         .extract::<i32>()
-                        .map_err(py_error)?,
+                        .map_err(|error| py_error(&error))?,
                 ),
                 _ => Err(CacheError::InvalidInput(
                     "compression algorithm and mode disagree".to_string(),
@@ -606,21 +614,21 @@ fn extract_shard_compression(value: &Bound<'_, PyAny>) -> CacheResult<ShardCompr
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(value.py()) => {
             let ratio = value
                 .getattr("ratio")
-                .map_err(py_error)?
+                .map_err(|error| py_error(&error))?
                 .extract::<f64>()
-                .map_err(py_error)?;
+                .map_err(|error| py_error(&error))?;
             ShardCompression::new(algo, ratio)
         }
-        Err(error) => Err(py_error(error)),
+        Err(error) => Err(py_error(&error)),
     }
 }
 
 fn extract_source_name(source: &Bound<'_, PyAny>) -> CacheResult<String> {
     let name = source
         .getattr("name")
-        .map_err(py_error)?
+        .map_err(|error| py_error(&error))?
         .extract::<String>()
-        .map_err(py_error)?;
+        .map_err(|error| py_error(&error))?;
     validate_source_name(&name)?;
     Ok(name)
 }
@@ -737,13 +745,17 @@ fn extract_cache_input(item: &Bound<'_, PyAny>) -> CacheResult<WriterInput> {
         ));
     }
 
-    let data = extract_data(&tuple.get_item(0).map_err(py_error)?)?;
-    let metadata = extract_metadata(&tuple.get_item(1).map_err(py_error)?)?;
+    let data = extract_data(&tuple.get_item(0).map_err(|error| py_error(&error))?)?;
+    let metadata = extract_metadata(&tuple.get_item(1).map_err(|error| py_error(&error))?)?;
     Ok(WriterInput { data, metadata })
 }
 
+/// Snapshot Python payload bytes before handing them to bounded Rust-owned workers.
 fn extract_data(value: &Bound<'_, PyAny>) -> CacheResult<Vec<u8>> {
     // Project-specific serialization must happen before CacheInput; here we only accept buffers.
+    if let Ok(bytes) = value.cast::<PyBytes>() {
+        return Ok(bytes.as_bytes().to_vec());
+    }
     PyByteArray::from(value)
         .map(|bytes| bytes.to_vec())
         .map_err(|_| CacheError::InvalidInput("data must be bytes-like".to_string()))
@@ -760,7 +772,7 @@ fn extract_metadata(value: &Bound<'_, PyAny>) -> CacheResult<BTreeMap<String, Me
             .cast::<PyString>()
             .map_err(|_| CacheError::InvalidInput("metadata keys must be strings".to_string()))?
             .to_str()
-            .map_err(py_error)?
+            .map_err(|error| py_error(&error))?
             .to_string();
         let value = extract_metadata_value(&value)?;
         metadata.insert(key, value);
@@ -787,7 +799,7 @@ fn extract_metadata_value(value: &Bound<'_, PyAny>) -> CacheResult<MetadataValue
     ))
 }
 
-fn py_error(error: PyErr) -> CacheError {
+fn py_error(error: &PyErr) -> CacheError {
     let message = error.to_string();
     // These exceptions should keep their Python control-flow semantics.
     if Python::attach(|py| error.is_instance_of::<PyKeyboardInterrupt>(py)) {

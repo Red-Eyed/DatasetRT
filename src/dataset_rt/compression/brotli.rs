@@ -7,7 +7,7 @@ use super::byte_buffer;
 use crate::types::{native_result, CacheError, CacheResult};
 
 /// Encode one record into a bounded buffer, prefixed by its exact decoded size.
-pub(super) fn compress(data: Vec<u8>, level: i32) -> CacheResult<Vec<u8>> {
+pub(super) fn compress(mut data: &[u8], level: i32) -> CacheResult<Vec<u8>> {
     let len = u32::try_from(data.len()).map_err(|_| {
         CacheError::InvalidInput("Brotli record exceeds u32 size-prefix limit".to_string())
     })?;
@@ -27,7 +27,7 @@ pub(super) fn compress(data: Vec<u8>, level: i32) -> CacheResult<Vec<u8>> {
     };
     let mut writer = Cursor::new(body);
     native_result("Brotli compression", || {
-        ::brotli::BrotliCompress(&mut data.as_slice(), &mut writer, &params).map_err(|error| {
+        ::brotli::BrotliCompress(&mut data, &mut writer, &params).map_err(|error| {
             CacheError::InvalidInput(format!("failed to compress Brotli record: {error}"))
         })
     })?;
@@ -111,7 +111,7 @@ mod tests {
                     .repeat(12),
                 (0..=255).collect(),
             ] {
-                let stored = compress(input.clone(), level)?;
+                let stored = compress(&input, level)?;
                 assert_eq!(decompress(&stored, input.len() as u64)?, input);
                 assert!(decompress(
                     stored

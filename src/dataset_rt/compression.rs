@@ -13,13 +13,13 @@ pub fn compress_payload(data: Vec<u8>, compression: &ShardCompression) -> CacheR
             algo: CompressionAlgo::None,
             ..
         }) => Ok(data),
-        ShardCompression::Brotli { level } => brotli::compress(data, *level),
-        ShardCompression::Zstd { level } => zstd::compress(data, *level),
+        ShardCompression::Brotli { level } => brotli::compress(&data, *level),
+        ShardCompression::Zstd { level } => zstd::compress(&data, *level),
         ShardCompression::Lz4Fast { acceleration } => {
-            compress_record(data, lz4::block::CompressionMode::FAST(*acceleration))
+            compress_record(&data, lz4::block::CompressionMode::FAST(*acceleration))
         }
         ShardCompression::Lz4HC { level } => {
-            compress_record(data, lz4::block::CompressionMode::HIGHCOMPRESSION(*level))
+            compress_record(&data, lz4::block::CompressionMode::HIGHCOMPRESSION(*level))
         }
         ShardCompression::Legacy(_) => {
             let len = u32::try_from(data.len()).map_err(|_| {
@@ -48,14 +48,14 @@ pub fn compress_payload(data: Vec<u8>, compression: &ShardCompression) -> CacheR
 }
 
 /// Encode a complete record with a validated upstream mode into a caller-owned buffer.
-fn compress_record(data: Vec<u8>, mode: lz4::block::CompressionMode) -> CacheResult<Vec<u8>> {
+fn compress_record(data: &[u8], mode: lz4::block::CompressionMode) -> CacheResult<Vec<u8>> {
     let capacity = lz4::block::compress_bound(data.len())
         .map_err(|error| CacheError::InvalidInput(format!("LZ4 record input rejected: {error}")))?
         .checked_add(4)
         .ok_or_else(|| CacheError::InvalidInput("LZ4 record capacity overflow".to_string()))?;
     let mut output = byte_buffer(capacity)?;
     let written = native_result("LZ4 record compression", || {
-        lz4::block::compress_to_buffer(&data, Some(mode), true, &mut output).map_err(|error| {
+        lz4::block::compress_to_buffer(data, Some(mode), true, &mut output).map_err(|error| {
             CacheError::InvalidInput(format!("failed to compress LZ4 record: {error}"))
         })
     })?;
