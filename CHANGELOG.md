@@ -2,6 +2,32 @@
 
 All notable changes to DatasetRT are documented here.
 
+## 0.6.0rc1
+
+### Performance
+
+- Reduce `to_torch_dataloader()` worker-private memory by sharing immutable
+  sampling snapshots instead of rebuilding population-sized index, weight, and
+  cumulative-weight arrays in each worker. Untouched full populations use
+  implicit unit weights. Preserve historical seeded draws, weighted and split
+  populations, persistent-worker continuation, and existing cache formats.
+- Build distinct sampling populations once with bounded buffers. Explicit
+  sampling snapshots require additional disk space; parent-owned metadata and
+  shared mapped pages still consume memory.
+
+### Documentation
+
+- Add reproducible worker-memory measurements and graphs for 10-million- and
+  30-million-row synthetic populations, including two- and four-worker cases.
+
+### Developers
+
+- Add exact legacy draw comparisons, snapshot corruption and lifetime tests,
+  and metadata-revision checks during loader construction.
+- Correct the DDP acceptance verifier to require empty output from workers
+  with zero sample quotas while retaining continuation checks for active workers.
+- Reserve Git-ignored `work_dir/` for local intermediate outputs.
+
 ## 0.5.14
 
 ### Performance
