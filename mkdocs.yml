@@ -63,5 +63,6 @@ nav:
   - Benchmarks:
       - Reader measurements: benchmarks.md
       - Storage layout benchmarks: storage-benchmarks.md
+      - DataLoader sampling memory: sampling-memory.md
       - Run your own benchmarks: remote-validation.md
       - Compare dataset tools: comparisons.md

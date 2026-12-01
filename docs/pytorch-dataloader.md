@@ -120,8 +120,9 @@ CPU in loading workers, then transfer batches to the training device as needed.
 - A launcher advertising `WORLD_SIZE>1` requires an initialized distributed process
   group before loader construction; otherwise construction raises `RuntimeError`.
 - The default shuffled partition mode replicates the population for global
-  weighted frequencies. Each consumer retains private sampling state; memory
-  grows with worker count. Explicit split mode changes the weighting tradeoff.
+  weighted frequencies. Consumers share immutable mapped sampling state;
+  decoded samples and prefetched batches still multiply with worker count.
+  Explicit split mode changes the weighting tradeoff.
 - Apply metadata edits **before** constructing the loader. Existing loaders use
   their exported snapshot. Build a new loader when the active population changes.
 - Set `num_workers=0` for a single-process baseline. Native reading remains

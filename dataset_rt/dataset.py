@@ -178,6 +178,35 @@ class CachedDataset:
         dataset.set_epoch_len(config.epoch_len)
         return dataset
 
+    @classmethod
+    def _from_sampling_configuration(
+        cls, config: DatasetConfiguration, metadata: pa.Table, sampling_path: Path
+    ) -> CachedDataset:
+        """Open immutable parent sampling state without restoring population-sized vectors."""
+        dataset = cls._load(
+            _RustDatasetRuntime(config.num_workers),
+            config.cache_paths,
+            config.reader_config,
+            num_workers=config.num_workers,
+        )
+        import pyarrow as pa
+
+        selection_capsule = dataset._inner.open_sampling_snapshot(
+            str(sampling_path), metadata.__arrow_c_stream__()
+        )
+        selection = (
+            None
+            if selection_capsule is None
+            else pa.RecordBatchReader._import_from_c_capsule(selection_capsule).read_all()
+        )
+        dataset._recipe = replace(
+            dataset._recipe,
+            sample_count=config.row_count,
+            metadata=MetadataSnapshot(metadata, selection),
+        )
+        dataset.set_epoch_len(config.epoch_len)
+        return dataset
+
     def _reader_recipe(self) -> ReaderRecipe:
         """Snapshot accepted reconstruction inputs without exporting default metadata.
 
@@ -431,8 +460,8 @@ class CachedDataset:
 
         ``worker_partition=None`` (the default) selects replicate for shuffled
         training and split for sequential reading. Replicate preserves global
-        weighted frequencies while retaining full private sampling state in
-        each consumer. Ten million f64 weights alone require 80 MB per consumer.
+        weighted frequencies. Consumers share immutable mapped sampling columns;
+        untouched full populations use an implicit unit-weight representation.
 
         ``worker_partition="split"`` divides active row positions across training
         processes, then their loading workers. Padding may repeat row positions.
@@ -475,7 +504,8 @@ class CachedDataset:
         Construction saves a config and active metadata Arrow without loading
         payloads or creating a consuming native reader. Parent edits do not change
         snapshots. Workers receive the config path and compact partition instructions,
-        map shared snapshot buffers, and build their own native sampling state. They do not query
+        map shared metadata and sampling snapshots without rebuilding population-sized
+        sampling arrays. They do not query
         distributed groups. With shuffle=True and seed="random", training processes
         agree a random partition seed during construction; construct loaders in
         the same order with the same global budget and batch size on every process.

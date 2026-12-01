@@ -60,6 +60,12 @@ impl ArrowMetadata {
         Ok(self)
     }
 
+    /// Retain a parent-validated mapped selection; row lookups still enforce source bounds.
+    pub fn select_snapshot(mut self, selection: UInt64Array) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+
     /// Return the active population size, including deliberately repeated positions.
     pub fn len(&self) -> usize {
         self.selection.as_ref().map_or(self.rows, Array::len)
@@ -88,6 +94,11 @@ impl ArrowMetadata {
             })?,
             None => position,
         };
+        if row >= self.rows {
+            return Err(CacheError::InvalidInput(
+                "mapped metadata row is out of range".to_string(),
+            ));
+        }
         let batch_index = self
             .offsets
             .partition_point(|offset| *offset <= row)

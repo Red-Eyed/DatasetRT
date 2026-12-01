@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::channel::{bounded, Receiver, Sender};
 
 use crate::sampling::EpochSampler;
+use crate::sampling_snapshot::SamplingSnapshot;
 use crate::storage::{LoadedCache, ShardReaderCache};
 use crate::types::{CacheError, CacheResult, LoadedSample, NumWorkers, PrefetchSize, SampleId};
 use crate::worker_pool::WorkerPool;
@@ -20,6 +21,12 @@ struct LoadedResult {
 }
 
 pub enum EpochPlan {
+    Mapped {
+        snapshot: Arc<SamplingSnapshot>,
+        sampler: Option<Box<EpochSampler>>,
+        len: usize,
+        start: usize,
+    },
     Sequential {
         len: usize,
         start: usize,
@@ -36,14 +43,29 @@ impl EpochPlan {
     /// Return the number of samples the plan will emit without materializing physical order.
     fn len(&self) -> usize {
         match self {
-            Self::Sequential { len, .. } => *len,
+            Self::Mapped { len, .. } | Self::Sequential { len, .. } => *len,
             Self::Shuffled { sampler, .. } => sampler.len(),
         }
     }
 
     /// Return the next physical sample without materializing an epoch-wide task list.
-    fn next_physical_index(&mut self, sequence: usize) -> Option<usize> {
+    fn next_physical_index(&mut self, sequence: usize) -> CacheResult<Option<usize>> {
         match self {
+            Self::Mapped {
+                snapshot,
+                sampler,
+                len,
+                start,
+            } => {
+                if sequence >= *len {
+                    return Ok(None);
+                }
+                let position = match sampler {
+                    Some(sampler) => sampler.next().transpose()?,
+                    None => wrapping_add_mod(*start, sequence, snapshot.len()),
+                };
+                Ok(position.and_then(|position| snapshot.physical(position)))
+            }
             Self::Sequential {
                 len,
                 start,
@@ -51,23 +73,23 @@ impl EpochPlan {
                 physical_indices,
             } => {
                 if sequence >= *len {
-                    return None;
+                    return Ok(None);
                 }
-                let active_index = wrapping_add_mod(*start, sequence, *population_len)?;
-                match physical_indices {
-                    Some(indices) => indices.get(active_index).copied(),
-                    None => Some(active_index),
-                }
+                let position = wrapping_add_mod(*start, sequence, *population_len);
+                Ok(position.and_then(|index| match physical_indices {
+                    Some(indices) => indices.get(index).copied(),
+                    None => Some(index),
+                }))
             }
             Self::Shuffled {
                 sampler,
                 physical_indices,
             } => {
-                let sampled_index = sampler.next()?;
-                match physical_indices {
-                    Some(indices) => indices.get(sampled_index).copied(),
-                    None => Some(sampled_index),
-                }
+                let position = sampler.next().transpose()?;
+                Ok(position.and_then(|index| match physical_indices {
+                    Some(indices) => indices.get(index).copied(),
+                    None => Some(index),
+                }))
             }
         }
     }
@@ -149,7 +171,7 @@ impl RuntimeIterator {
     /// Submit one finite read job while preserving its planned output sequence.
     fn schedule_next(&mut self) -> CacheResult<()> {
         let sequence = self.scheduled;
-        let physical_index = self.plan.next_physical_index(sequence).ok_or_else(|| {
+        let physical_index = self.plan.next_physical_index(sequence)?.ok_or_else(|| {
             CacheError::WorkerFailed.context(format!(
                 "reader scheduling: missing planned sample at sequence {sequence}"
             ))

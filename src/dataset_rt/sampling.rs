@@ -1,11 +1,19 @@
+use crate::sampling_snapshot::SamplingSnapshot;
 use rand::distributions::WeightedIndex;
 use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
+use std::sync::Arc;
 
 use crate::types::{native_result, CacheError, CacheResult};
 
 #[derive(Clone)]
 pub enum EpochSampler {
+    Mapped {
+        snapshot: Arc<SamplingSnapshot>,
+        seed: u64,
+        next_draw: u64,
+        remaining: usize,
+    },
     Uniform {
         seed: u64,
         next_draw: u64,
@@ -61,20 +69,51 @@ impl EpochSampler {
         })
     }
 
+    /// Retain shared sampling columns for an iterator without copying population-sized state.
+    pub fn mapped(
+        snapshot: Arc<SamplingSnapshot>,
+        seed: u64,
+        start_draw: u64,
+        epoch_len: usize,
+    ) -> Self {
+        Self::Mapped {
+            snapshot,
+            seed,
+            next_draw: start_draw,
+            remaining: epoch_len,
+        }
+    }
+
     /// Return the remaining epoch length for scheduler accounting.
     pub fn len(&self) -> usize {
         match self {
-            Self::Uniform { remaining, .. } | Self::Weighted { remaining, .. } => *remaining,
+            Self::Mapped { remaining, .. }
+            | Self::Uniform { remaining, .. }
+            | Self::Weighted { remaining, .. } => *remaining,
         }
     }
 }
 
 impl Iterator for EpochSampler {
-    type Item = usize;
+    type Item = CacheResult<usize>;
 
     /// Draw the next physical sample index with replacement until the epoch is exhausted.
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            Self::Mapped {
+                snapshot,
+                seed,
+                next_draw,
+                remaining,
+            } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                let mut rng = sample_rng(*seed, *next_draw);
+                *next_draw = next_draw.saturating_add(1);
+                *remaining -= 1;
+                Some(snapshot.sample(&mut rng))
+            }
             Self::Uniform {
                 seed,
                 next_draw,
@@ -87,7 +126,7 @@ impl Iterator for EpochSampler {
                 let mut rng = sample_rng(*seed, *next_draw);
                 *next_draw = next_draw.saturating_add(1);
                 *remaining -= 1;
-                Some(rng.gen_range(0..*sample_count))
+                Some(Ok(rng.gen_range(0..*sample_count)))
             }
             Self::Weighted {
                 distribution,
@@ -101,7 +140,7 @@ impl Iterator for EpochSampler {
                 let mut rng = sample_rng(*seed, *next_draw);
                 *next_draw = next_draw.saturating_add(1);
                 *remaining -= 1;
-                Some(distribution.sample(&mut rng))
+                Some(Ok(distribution.sample(&mut rng)))
             }
         }
     }
@@ -136,7 +175,7 @@ pub fn validate_weights(weights: &[f64], sample_count: usize) -> CacheResult<()>
 /// Collect a weighted epoch for tests that need direct sequence comparison.
 #[cfg(test)]
 fn plan_epoch(weights: &[f64], seed: u64, start_draw: u64) -> CacheResult<Vec<usize>> {
-    Ok(EpochSampler::weighted(weights, seed, start_draw, weights.len())?.collect())
+    EpochSampler::weighted(weights, seed, start_draw, weights.len())?.collect()
 }
 
 /// Derive one deterministic draw RNG from the dataset seed and global draw index.

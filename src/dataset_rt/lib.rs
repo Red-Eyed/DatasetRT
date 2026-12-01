@@ -13,6 +13,7 @@ mod dataset_runtime;
 mod runtime;
 mod samples_metadata;
 mod sampling;
+mod sampling_snapshot;
 mod storage;
 mod types;
 mod worker_pool;

@@ -193,12 +193,13 @@ Existing files are never overwritten. Configuration is published last.
 
 Workers receive a config path and compact plans, map the same immutable Arrow
 buffers, and pass row-position views to Rust without gathering metadata columns.
-A shuffled split creates one memory-mapped permutation per loader, shared by its
-workers. Cache indexes map their original immutable files; selected physical
-indices, weights, and sampling state remain process-local. This avoids inherited Polars thread
-pools in forked children. Rust validates selected metadata and owns sampling and
-reads. One common seed determines partition ordering; distinct derived seeds
-identify native sampling streams. Empty quotas create no native state.
+A shuffled split creates one memory-mapped permutation per loader; the parent
+uses it to prepare mapped sampling snapshots. Cache indexes map their original
+immutable files. Workers share selected physical indices, weights, and cumulative
+weights while retaining private cursors and bounded read queues. Rust validates
+sampling populations in the parent and owns sampling and reads. Workers avoid
+inherited Polars thread pools. One common seed determines partition ordering;
+distinct derived seeds identify native sampling streams. Empty quotas create no native state.
 
 ### How metadata sharing uses mmap
 
@@ -217,11 +218,11 @@ Pages can be loaded on demand and reclaimed by the OS; mapping a file does not
 require loading its full contents into a private heap allocation.
 
 For shuffled splits, the parent also creates `partition-order.npy` beside the
-config. Workers map that file read-only and use their assigned row positions.
+config. It reads that file to publish one mapped sampling snapshot per distinct
+population; workers use those prepared source-row and physical-index columns.
 Cache indexes also use read-only mmap of each cache's original `index.bin`.
-Independent loaders on one host share those pages without exporting a second
-index file. Selected physical indices, weights, and sampling arrays remain
-process-local. Separate metadata exports have separate backing files, and processes
+Independent loaders on one host share those index pages without exporting a second
+index file. Separate metadata/sampling exports have separate backing files, and processes
 on different hosts do not share physical memory. Explicit DataFrame operations
 or selected-table exports may still allocate new buffers.
 
@@ -309,9 +310,9 @@ Sequential reads accept the default random mode but reject explicit integer seed
 
 `worker_partition=None` selects replicate for shuffled weighted training and
 split for sequential reading. Replicate preserves full-population weighted
-sampling but retains private weights and sampling arrays in every consumer.
-Ten million f64 weights alone use 80 MB per consumer. Explicit split remains
-available as a memory tradeoff and can change global weighted frequencies.
+sampling while sharing immutable sampling state between consumers. Explicit
+split partitions populations and can change global weighted frequencies; it is
+not required to avoid replicated private sampling vectors.
 
 `CachedDataset.to_torch_dataloader()` returns a finite PyTorch DataLoader for
 training or evaluation. The legacy `to_torch_iterable_dataset()` is unchanged.
@@ -366,20 +367,45 @@ Keep snapshots immutable and accessible to all consumers. Hard parent terminatio
 can leave temporary artifacts behind.
 
 Metadata column buffers are mapped from one immutable Arrow snapshot and shared
-by consumers on the same host. Rust retains their owners and validates selected
-identities and weights without copying metadata columns or serializing them into
-IPC bytes. Original cache export uses mapped input and chunks of at most 65,536
-rows, bounding transient serialization memory by chunk metadata size. Shuffled
-splits share one mapped O(rows) permutation instead of rebuilding it per worker.
-Metadata view descriptors scale with record batches, and selected validation is
-O(selected rows × log(record batches)); it does not scan all physical samples
-for each row. Cache indexes share mapped pages from their original files.
-Selected physical indices, weights, and sampling state remain process-local.
-Replicate mode retains full sampling arrays in each
-consumer. Explicitly requesting a selected metadata DataFrame gathers its columns.
-Native payload queues remain bounded by `ReaderConfig.prefetch_size`; Torch
-batch prefetch multiplies by worker count. New config bundles use version 2 and
-Arrow only; old Parquet exports must be recreated.
+by consumers on the same host. Original cache export uses mapped input and chunks
+of at most 65,536 rows, bounding transient serialization memory by chunk metadata
+size. The parent validates each distinct sampling population and writes its
+immutable snapshot with bounded buffers. Shuffled splits read one mapped O(rows)
+permutation during preparation, preserving the historical population ordering.
+
+Workers map sampling columns directly rather than reconstructing physical-index,
+weight, and cumulative-weight vectors. Explicit snapshots store four contiguous
+little-endian 64-bit columns: source row, physical index, cumulative weight, and
+original weight. Construction is O(selected rows) per population, with at most
+four 65,536-row temporary column buffers. Weighted draws use the original float
+RNG distribution and an O(log selected rows) cumulative search. Original weights
+are retained separately because subtracting rounded cumulative values would
+change later reconstruction. Consumers of a replicated population map the same
+file. Each split population has its own cumulative sequence.
+
+An untouched full population with no partition ordering uses a 64-byte header
+and implicit unit weights/identities, for populations up to 2**53 rows. It still
+uses the historical weighted float draws, preserving loader sequences rather
+than switching to integer uniform draws. Explicitly supplied unit-weight tables
+retain the explicit path. Direct dataset sampling is unchanged.
+
+Sampling files are published without overwriting existing artifacts after their
+contents are synced, and marked read-only. Their mappings retain shared owners
+through iterators and Arrow row views. Worker setup checks headers and lengths;
+parent-validated columns must remain immutable, just like cache files. This is
+an internal loader artifact, not a new payload cache format or public config
+version. Public `dump_config()`/`from_config()` Arrow bundles remain compatible.
+Loader construction still exports the combined metadata Arrow file; this change
+removes derived worker arrays, not the export's disk space or O(rows × columns)
+preparation work. A source dataset with explicit edits still owns its accepted
+in-memory arrays in the parent.
+
+Metadata descriptors scale with record batches. Cache indexes share mapped pages
+from their original files. Explicitly requesting a selected metadata DataFrame
+gathers its columns. Native payload queues remain bounded by
+`ReaderConfig.prefetch_size`; Torch batch prefetch multiplies by worker count.
+New public config bundles use version 2 and Arrow only; old Parquet exports must
+be recreated.
 
 `num_workers` controls Torch processes; `native_num_workers` controls Rust reader
 threads per consuming process. Context, pinning, prefetch, timeout, worker
@@ -475,9 +501,9 @@ indexes, retains metadata owners and `native_num_workers` read threads, and reta
 bounded native prefetch state. Torch also prefetches worker batches according to
 `prefetch_factor` and `batch_size`; these bounds multiply across ranks/workers.
 Metadata pages are shared for readers mapping the same snapshot on one host;
-cache index pages are also shared on one host, while private sampling arrays
-still multiply across ranks. Separate loader
-exports create separate mapped snapshots. The tests
+cache index pages are also shared on one host. Sampling columns are shared
+within each loader export; separate rank/loader exports create separate files
+and do not automatically share their sampling pages. The tests
 bound their fixture observations and serialize multi-rank cases across pytest
 workers to avoid turning correctness tests into unbounded process fan-out.
 

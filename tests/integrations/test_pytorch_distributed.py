@@ -421,6 +421,11 @@ def verify_report(report: RankReport, case: Case) -> None:
         ]
     for worker in range(max(1, case.workers)):
         observed = tuple(item for item in report.observations if item.worker == worker)
+        if not report.positions[worker]:
+            # Whole-batch quotas can leave configured workers idle across every pass.
+            assert not observed
+            assert not any(item.worker == worker for item in report.continuation)
+            continue
         if case.workers and observed:
             assert len({item.pid for item in observed}) == 1
             assert observed[0].pid != report.pid

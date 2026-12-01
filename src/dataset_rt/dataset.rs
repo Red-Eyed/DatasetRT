@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use arrow_array::Array;
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyCapsule, PyDict};
@@ -15,6 +16,7 @@ use crate::samples_metadata::{
     write_samples_metadata_file, ActiveMetadataTable, WeightState,
 };
 use crate::sampling::EpochSampler;
+use crate::sampling_snapshot::SamplingSnapshot;
 use crate::storage::{load_cache, LoadedCache};
 use crate::types::{
     CacheError, CacheResult, EpochLen, MetadataField, MetadataValue, NumWorkers, PrefetchSize,
@@ -41,6 +43,7 @@ struct DatasetState {
 }
 
 struct MutableDatasetState {
+    metadata_revision: u64,
     active: ActiveMetadata,
     original_metadata: Option<ArrowMetadata>,
     epoch_len: EpochLen,
@@ -51,6 +54,10 @@ struct MutableDatasetState {
 enum ActiveMetadata {
     Full,
     Table(ActiveMetadataTable),
+    Snapshot {
+        sampling: Arc<SamplingSnapshot>,
+        metadata: ArrowMetadata,
+    },
 }
 
 #[pymethods]
@@ -159,6 +166,166 @@ impl PyCachedDataset {
             .map_err(CacheError::into_py_err)
     }
 
+    /// Identify the accepted metadata state so multi-artifact exports cannot mix updates.
+    fn metadata_revision(&self) -> PyResult<u64> {
+        let guard = self
+            .inner
+            .mutable
+            .lock()
+            .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
+        Ok(guard.metadata_revision)
+    }
+
+    /// Build one parent-owned population artifact; workers never reconstruct its dense arrays.
+    #[pyo3(signature = (path, offset, length, order=None, revision=None))]
+    fn export_sampling_snapshot(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        offset: usize,
+        length: usize,
+        order: Option<&Bound<'_, PyCapsule>>,
+        revision: Option<u64>,
+    ) -> PyResult<()> {
+        let order = order.map(import_selection).transpose()?;
+        let guard = self
+            .inner
+            .mutable
+            .lock()
+            .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
+        if revision.is_some_and(|revision| revision != guard.metadata_revision) {
+            return Err(CacheError::InvalidInput("dataset metadata changed during loader construction; finish metadata updates before constructing a loader".to_string()).into_py_err());
+        }
+        let count = active_len(&guard.active, self.inner.total_samples);
+        if length == 0
+            || order
+                .as_ref()
+                .is_some_and(|order| order.len() != count || order.null_count() != 0)
+        {
+            return Err(CacheError::InvalidInput(
+                "sampling population/order length mismatch".to_string(),
+            )
+            .into_py_err());
+        }
+        let implicit = matches!(guard.active, ActiveMetadata::Full)
+            && offset == 0
+            && length == count
+            && order.is_none()
+            && count as u64 <= 1_u64 << 53;
+        let mut signal_error = None;
+        let outcome = SamplingSnapshot::write(
+            std::path::Path::new(path),
+            length,
+            count,
+            implicit,
+            |position| {
+                if position % crate::samples_metadata::METADATA_BATCH_ROWS == 0 {
+                    py.check_signals().map_err(|error| {
+                        signal_error = Some(error);
+                        CacheError::WorkerFailed
+                    })?;
+                }
+                let index = advance_cyclic_offset(offset % count, position, count)?;
+                let source = match &order {
+                    Some(order) => usize::try_from(order.value(index)).map_err(|_| {
+                        CacheError::InvalidInput("partition row exceeds usize".to_string())
+                    })?,
+                    None => index,
+                };
+                match &guard.active {
+                    ActiveMetadata::Full if source < count => Ok((source, source, 1.0)),
+                    ActiveMetadata::Table(active) => {
+                        let physical =
+                            active
+                                .physical_indices
+                                .get(source)
+                                .copied()
+                                .ok_or_else(|| {
+                                    CacheError::InvalidInput(
+                                        "partition row is out of range".to_string(),
+                                    )
+                                })?;
+                        let weight = active
+                            .weights
+                            .get(source)
+                            .copied()
+                            .ok_or(CacheError::WorkerFailed)?;
+                        Ok((source, physical, weight))
+                    }
+                    ActiveMetadata::Snapshot { sampling, .. } => {
+                        let physical = sampling.physical(source).ok_or_else(|| {
+                            CacheError::InvalidInput("partition row is out of range".to_string())
+                        })?;
+                        Ok((source, physical, sampling.weight(source)?))
+                    }
+                    ActiveMetadata::Full => Err(CacheError::InvalidInput(
+                        "partition row is out of range".to_string(),
+                    )),
+                }
+            },
+        );
+        if let Some(error) = signal_error {
+            return Err(error);
+        }
+        outcome.map_err(CacheError::into_py_err)
+    }
+
+    /// Open parent-validated immutable sampling columns without scanning or copying their rows.
+    fn open_sampling_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        path: &str,
+        metadata: &Bound<'_, PyCapsule>,
+    ) -> PyResult<Option<Bound<'py, PyCapsule>>> {
+        let sampling = Arc::new(
+            SamplingSnapshot::open(std::path::Path::new(path)).map_err(CacheError::into_py_err)?,
+        );
+        let mut metadata = import_table(metadata)?;
+        if metadata.len() != sampling.source_len() {
+            return Err(CacheError::InvalidInput(format!(
+                "sampling snapshot metadata row count mismatch: expected {}, actual {}",
+                sampling.source_len(),
+                metadata.len()
+            ))
+            .into_py_err());
+        }
+        let selection_export =
+            if let Some(selection) = sampling.selection().map_err(CacheError::into_py_err)? {
+                let batch = arrow_array::RecordBatch::try_from_iter([(
+                    "row_index",
+                    Arc::new(selection.clone()) as arrow_array::ArrayRef,
+                )])
+                .map_err(|error| CacheError::from(error).into_py_err())?;
+                let exported = ArrowMetadata::new(batch.schema(), vec![batch])
+                    .map_err(CacheError::into_py_err)?
+                    .export(py)?;
+                metadata = metadata.select_snapshot(selection);
+                Some(exported)
+            } else {
+                None
+            };
+        if selection_export.is_none() && metadata.len() != sampling.len() {
+            return Err(CacheError::InvalidInput(
+                "sampling snapshot metadata row count mismatch".to_string(),
+            )
+            .into_py_err());
+        }
+        let mut guard = self
+            .inner
+            .mutable
+            .lock()
+            .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
+        let next_revision =
+            next_metadata_revision(guard.metadata_revision).map_err(CacheError::into_py_err)?;
+        guard.epoch_len = EpochLen::new(sampling.len()).map_err(CacheError::into_py_err)?;
+        guard.metadata_revision = next_revision;
+        guard.active = ActiveMetadata::Snapshot { sampling, metadata };
+        guard.original_metadata = None;
+        guard.sequential_offset = 0;
+        guard.shuffled_draw_offset = 0;
+        Ok(selection_export)
+    }
+
     /// Validate a shared Arrow snapshot and optional row view before atomically replacing state.
     #[pyo3(signature = (metadata, selection=None))]
     fn update_metadata_arrow(
@@ -239,6 +406,10 @@ impl DatasetState {
                 )?;
                 Ok(self.total_samples)
             }
+            ActiveMetadata::Snapshot { metadata, .. } => {
+                metadata.write_file(path)?;
+                Ok(metadata.len())
+            }
             ActiveMetadata::Table(active) => {
                 active.metadata.write_file(path)?;
                 Ok(active.metadata.len())
@@ -295,6 +466,7 @@ impl DatasetState {
             num_workers,
             shuffle,
             mutable: Mutex::new(MutableDatasetState {
+                metadata_revision: 0,
                 active: ActiveMetadata::Full,
                 original_metadata: None,
                 epoch_len: EpochLen::new(total_samples)?,
@@ -320,6 +492,29 @@ impl DatasetState {
     fn epoch_plan(&self) -> CacheResult<EpochPlan> {
         let mut guard = self.mutable.lock().map_err(|_| CacheError::WorkerFailed)?;
         let epoch_len = guard.epoch_len.as_usize();
+        if let ActiveMetadata::Snapshot { sampling, .. } = &guard.active {
+            let sampling = Arc::clone(sampling);
+            let start = guard.sequential_offset;
+            let sampler = if self.shuffle {
+                let offset = guard.shuffled_draw_offset;
+                guard.shuffled_draw_offset = advance_draw_offset(offset, epoch_len)?;
+                Some(Box::new(EpochSampler::mapped(
+                    Arc::clone(&sampling),
+                    self.seed,
+                    offset,
+                    epoch_len,
+                )))
+            } else {
+                guard.sequential_offset = advance_cyclic_offset(start, epoch_len, sampling.len())?;
+                None
+            };
+            return Ok(EpochPlan::Mapped {
+                snapshot: sampling,
+                sampler,
+                len: epoch_len,
+                start,
+            });
+        }
         if !self.shuffle {
             let population_len = active_len(&guard.active, self.total_samples);
             let start = guard.sequential_offset;
@@ -335,6 +530,7 @@ impl DatasetState {
         let start_draw = guard.shuffled_draw_offset;
         let next_draw = advance_draw_offset(start_draw, epoch_len)?;
         let plan = match &guard.active {
+            ActiveMetadata::Snapshot { .. } => Err(CacheError::WorkerFailed),
             ActiveMetadata::Full => Ok::<EpochPlan, CacheError>(EpochPlan::Shuffled {
                 sampler: Box::new(EpochSampler::uniform(
                     self.total_samples,
@@ -382,6 +578,7 @@ impl DatasetState {
         let mut guard = self.mutable.lock().map_err(|_| CacheError::WorkerFailed)?;
         match &guard.active {
             ActiveMetadata::Table(active) => Ok(active.metadata.clone()),
+            ActiveMetadata::Snapshot { metadata, .. } => Ok(metadata.clone()),
             ActiveMetadata::Full => {
                 if guard.original_metadata.is_none() {
                     guard.original_metadata = Some(build_samples_metadata(
@@ -415,6 +612,8 @@ impl MutableDatasetState {
     /// Replace the population and epoch length together after validating the row count.
     fn replace_active(&mut self, active: ActiveMetadataTable) -> CacheResult<()> {
         let epoch_len = EpochLen::new(active.physical_indices.len())?;
+        let revision = next_metadata_revision(self.metadata_revision)?;
+        self.metadata_revision = revision;
         self.active = ActiveMetadata::Table(active);
         self.original_metadata = None;
         self.epoch_len = epoch_len;
@@ -424,16 +623,24 @@ impl MutableDatasetState {
     }
 }
 
+/// Never reuse a metadata revision after a successful authoritative state replacement.
+fn next_metadata_revision(revision: u64) -> CacheResult<u64> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| CacheError::InvalidInput("metadata revision overflow".to_string()))
+}
+
 fn active_len(active: &ActiveMetadata, total_samples: usize) -> usize {
     match active {
         ActiveMetadata::Full => total_samples,
         ActiveMetadata::Table(active) => active.physical_indices.len(),
+        ActiveMetadata::Snapshot { sampling, .. } => sampling.len(),
     }
 }
 
 fn active_physical_indices(active: &ActiveMetadata) -> Option<Arc<Vec<usize>>> {
     match active {
-        ActiveMetadata::Full => None,
+        ActiveMetadata::Full | ActiveMetadata::Snapshot { .. } => None,
         ActiveMetadata::Table(active) => Some(Arc::clone(&active.physical_indices)),
     }
 }

@@ -20,6 +20,8 @@
 !/docs_overrides/main.html
 !/docs/benchmark-results.json
 !/docs/storage-benchmark-results.json
+!/docs/sampling-memory-results.json
+!/docs/assets/sampling-memory.svg
 !/docs/assets/social-preview.jpg
 !/tests/fixtures/manifest-v2/**
 !/tests/fixtures/format-v4/**

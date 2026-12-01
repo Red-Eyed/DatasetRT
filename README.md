@@ -173,8 +173,8 @@ payloads makes those changes possible without reading every payload:
 See the [reader measurements](https://red-eyed.github.io/DatasetRT/benchmarks/)
 for startup, throughput, and memory results. End-to-end speed also depends on
 storage, payload size, unpacking, transforms, and worker configuration.
-Weights, sampling state, decoded records, and prefetched batches still consume
-memory per worker; see the [multiprocessing memory guide](https://red-eyed.github.io/DatasetRT/runtime-guide/#share-metadata-and-indexes-with-mmap).
+Loading workers share mapped sampling snapshots. Iterator state, decoded records,
+and prefetched batches still consume memory per worker; see the [multiprocessing memory guide](https://red-eyed.github.io/DatasetRT/runtime-guide/#share-metadata-and-indexes-with-mmap).
 
 ## The Core Idea
 

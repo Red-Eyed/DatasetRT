@@ -1,0 +1,229 @@
+{
+  "measured_on": "2026-12-01",
+  "platform": "macOS 27.2.1 ARM64; CPython 3.11.15; Torch 2.14.1; psutil 7.2.2; Arrow 26.0.0; Polars 1.43.1",
+  "package_build": "Local development extension on branch 0.6.rc, based on 2d304f1f73365bd6bb23f6d0dc3cc01df5a8675c; package metadata remains 0.5.14. Includes the implementation accompanying this report.",
+  "baseline": "LegacyReaderAdapter uses unchanged dense worker reconstruction and WeightedIndex; both backends use current parent loader preparation, including sampling artifact construction.",
+  "workloads": "Two synthetic caches, repeated addresses of a writer-generated payload record, streamed primitive metadata; 52,000 fixed draws, batch size 32, native workers 1, native prefetch 2, Torch prefetch 1, persistent spawned loading workers.",
+  "measurement_boundary": "Each worker measures its own USS/RSS after every consumer has delivered a batch. Parent peak USS is sampled every 20 ms including parent metadata setup and loader preparation. USS measures resident unique pages; it excludes shared residency and may exclude compressed/swapped memory. Summed RSS double-counts shared mappings.",
+  "repetitions": 1,
+  "runs": [
+    {
+      "backend": "legacy",
+      "rows": 10000000,
+      "weighted": false,
+      "workers": 2,
+      "worker_uss": [
+        425164800,
+        425361408
+      ],
+      "worker_rss": [
+        1071218688,
+        1070891008
+      ],
+      "parent_uss_before_loader": 423264256,
+      "parent_uss_after_first_batches": 188530688,
+      "construction_seconds": 0.38809941709041595,
+      "first_batches_seconds": 4.074021040927619,
+      "remaining_draws_seconds": 0.7700656249653548,
+      "digest": "10dc5cdb718a527a4295a4c923cf50adc727a7feaef9ec85714bdca61a258703",
+      "parent_peak_uss": 429375488
+    },
+    {
+      "backend": "mapped",
+      "rows": 10000000,
+      "weighted": false,
+      "workers": 2,
+      "worker_uss": [
+        185352192,
+        185303040
+      ],
+      "worker_rss": [
+        831406080,
+        830832640
+      ],
+      "parent_uss_before_loader": 423133184,
+      "parent_uss_after_first_batches": 189235200,
+      "construction_seconds": 0.38431537500582635,
+      "first_batches_seconds": 1.0919401668943465,
+      "remaining_draws_seconds": 0.8212147910380736,
+      "digest": "10dc5cdb718a527a4295a4c923cf50adc727a7feaef9ec85714bdca61a258703",
+      "parent_peak_uss": 429555712
+    },
+    {
+      "backend": "legacy",
+      "rows": 30000000,
+      "weighted": false,
+      "workers": 2,
+      "worker_uss": [
+        876412928,
+        876199936
+      ],
+      "worker_rss": [
+        2657091584,
+        2656878592
+      ],
+      "parent_uss_before_loader": 903593984,
+      "parent_uss_after_first_batches": 32751616,
+      "construction_seconds": 1.1605277919443324,
+      "first_batches_seconds": 11.780365000013262,
+      "remaining_draws_seconds": 1.2620823750039563,
+      "digest": "f82cdfd431b8db0528eb7c7679a01a01ca776ea694d4d9d3d44b52c8d763f4ac",
+      "parent_peak_uss": 910639104
+    },
+    {
+      "backend": "mapped",
+      "rows": 30000000,
+      "weighted": false,
+      "workers": 2,
+      "worker_uss": [
+        187105280,
+        187056128
+      ],
+      "worker_rss": [
+        1968308224,
+        1967734784
+      ],
+      "parent_uss_before_loader": 903299072,
+      "parent_uss_after_first_batches": 191840256,
+      "construction_seconds": 1.1464302910026163,
+      "first_batches_seconds": 2.2492627090541646,
+      "remaining_draws_seconds": 0.7586532500572503,
+      "digest": "f82cdfd431b8db0528eb7c7679a01a01ca776ea694d4d9d3d44b52c8d763f4ac",
+      "parent_peak_uss": 914161664
+    },
+    {
+      "backend": "legacy",
+      "rows": 10000000,
+      "weighted": true,
+      "workers": 2,
+      "worker_uss": [
+        425639936,
+        425836544
+      ],
+      "worker_rss": [
+        1071693824,
+        1071366144
+      ],
+      "parent_uss_before_loader": 1015922688,
+      "parent_uss_after_first_batches": 700186624,
+      "construction_seconds": 1.3090477909427136,
+      "first_batches_seconds": 4.268416875042021,
+      "remaining_draws_seconds": 0.7783637919928879,
+      "digest": "9ed3e3469f9c0bcf05a9c717803d4be5a4a7da0f528488992d1625b50d537dcb",
+      "parent_peak_uss": 1020280832
+    },
+    {
+      "backend": "mapped",
+      "rows": 10000000,
+      "weighted": true,
+      "workers": 2,
+      "worker_uss": [
+        185434112,
+        185286656
+      ],
+      "worker_rss": [
+        835420160,
+        834977792
+      ],
+      "parent_uss_before_loader": 1015480320,
+      "parent_uss_after_first_batches": 699842560,
+      "construction_seconds": 1.2668103749165311,
+      "first_batches_seconds": 1.156090792035684,
+      "remaining_draws_seconds": 0.8153852090472355,
+      "digest": "9ed3e3469f9c0bcf05a9c717803d4be5a4a7da0f528488992d1625b50d537dcb",
+      "parent_peak_uss": 1020346368
+    },
+    {
+      "backend": "legacy",
+      "rows": 30000000,
+      "weighted": true,
+      "workers": 2,
+      "worker_uss": [
+        783826944,
+        788676608
+      ],
+      "worker_rss": [
+        2565029888,
+        2569355264
+      ],
+      "parent_uss_before_loader": 2633351168,
+      "parent_uss_after_first_batches": 1015382016,
+      "construction_seconds": 3.5442392909899354,
+      "first_batches_seconds": 12.196369708981365,
+      "remaining_draws_seconds": 0.8594938749447465,
+      "digest": "ba34211792ca6a72ef2b7e8dc7270ff216a2f589a64467bb30468ef5448fa7eb",
+      "parent_peak_uss": 2633351168
+    },
+    {
+      "backend": "mapped",
+      "rows": 30000000,
+      "weighted": true,
+      "workers": 2,
+      "worker_uss": [
+        188203008,
+        187645952
+      ],
+      "worker_rss": [
+        1975140352,
+        1973387264
+      ],
+      "parent_uss_before_loader": 2633105408,
+      "parent_uss_after_first_batches": 1666285568,
+      "construction_seconds": 3.421401167055592,
+      "first_batches_seconds": 2.645242791972123,
+      "remaining_draws_seconds": 0.9001537919975817,
+      "digest": "ba34211792ca6a72ef2b7e8dc7270ff216a2f589a64467bb30468ef5448fa7eb",
+      "parent_peak_uss": 2638938112
+    },
+    {
+      "backend": "legacy",
+      "rows": 10000000,
+      "weighted": false,
+      "workers": 4,
+      "worker_uss": [
+        425230336,
+        425541632,
+        425525248,
+        425476096
+      ],
+      "worker_rss": [
+        1071284224,
+        1071579136,
+        1071087616,
+        1071022080
+      ],
+      "parent_uss_before_loader": 423378944,
+      "parent_uss_after_first_batches": 191250432,
+      "construction_seconds": 0.36619199998676777,
+      "first_batches_seconds": 4.547914374968968,
+      "remaining_draws_seconds": 0.5353843329939991,
+      "digest": "c328bf82276e67e406548d1af13b510fae8c5dc06a1b1ccf31296c07d5db9f23",
+      "parent_peak_uss": 433979392
+    },
+    {
+      "backend": "mapped",
+      "rows": 10000000,
+      "weighted": false,
+      "workers": 4,
+      "worker_uss": [
+        185384960,
+        186023936,
+        186089472,
+        185516032
+      ],
+      "worker_rss": [
+        831438848,
+        832061440,
+        832159744,
+        831062016
+      ],
+      "parent_uss_before_loader": 422854656,
+      "parent_uss_after_first_batches": 187695104,
+      "construction_seconds": 0.3673891250509769,
+      "first_batches_seconds": 1.2509167089592665,
+      "remaining_draws_seconds": 0.4753222910221666,
+      "digest": "c328bf82276e67e406548d1af13b510fae8c5dc06a1b1ccf31296c07d5db9f23",
+      "parent_peak_uss": 427687936
+    }
+  ]
+}

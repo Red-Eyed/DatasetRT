@@ -44,8 +44,9 @@ DatasetRT's costs and boundaries matter:
   name does not fingerprint preprocessing code.
 - `shuffle=True` means weighted sampling with replacement, so it does not ensure
   each physical sample appears exactly once per epoch.
-- Metadata edits require a columnar population table. Replicated loading workers
-  retain private sampling state, so increasing workers can increase memory use.
+- Metadata edits require a columnar population table. Loading workers share
+  mapped sampling snapshots, while decoded records and batch prefetch still
+  increase memory use with worker count.
 
 ## When another boundary fits better
 

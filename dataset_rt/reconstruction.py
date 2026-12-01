@@ -25,6 +25,7 @@ from dataset_rt.config import ReaderConfig  # noqa: TC001 - Pydantic resolves th
 
 if TYPE_CHECKING:
     from dataset_rt.dataset import CachedDataset
+    from dataset_rt.integrations.loading import WorkerPlan
 
 CONFIG_NAME = "dataset.json"
 METADATA_NAME = "metadata.arrow"
@@ -106,6 +107,35 @@ def prepare_row_order(path: FilePath, count: int, seed: int) -> None:
         order[start:end] = np.arange(start, end, dtype=np.uint64)
     np.random.default_rng(seed).shuffle(order)
     order.flush()
+
+
+def sampling_snapshot_path(config_path: Path, offset: int, length: int) -> Path:
+    """Give consumers of the same prepared population one shared immutable artifact."""
+    return config_path.parent / f"sampling-{offset}-{length}.bin"
+
+
+def prepare_sampling_snapshots(
+    dataset: CachedDataset, config_path: Path, plans: tuple[WorkerPlan, ...], revision: int
+) -> None:
+    """Build distinct populations once in the parent; retain mapped permutation buffers."""
+    order_path = config_path.parent / ORDER_NAME
+    order = None
+    if any(plan.partition_seed is not None for plan in plans):
+        values = np.load(order_path, mmap_mode="r", allow_pickle=False)
+        order = pa.table({"row_index": pa.array(values, type=pa.uint64())})
+    prepared: set[tuple[int, int]] = set()
+    for plan in plans:
+        key = (plan.offset, plan.population_size)
+        if plan.sample_count == 0 or key in prepared:
+            continue
+        dataset._inner.export_sampling_snapshot(
+            str(sampling_snapshot_path(config_path, *key)),
+            plan.offset,
+            plan.population_size,
+            None if order is None else order.__arrow_c_stream__(),
+            revision,
+        )
+        prepared.add(key)
 
 
 def population_selection(

@@ -26,8 +26,9 @@ from dataset_rt.reconstruction import (
     DatasetConfiguration,
     load_configuration,
     load_metadata,
-    population_selection,
     prepare_row_order,
+    prepare_sampling_snapshots,
+    sampling_snapshot_path,
 )
 from dataset_rt.records import CachedSample, RowSpan
 
@@ -157,13 +158,6 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
 
         config = load_configuration(self.config_path)
         metadata = load_metadata(self.config_path, config)
-        selection = population_selection(
-            self.config_path,
-            config.row_count,
-            offset=recipe.offset,
-            length=recipe.population_size,
-            partition_seed=recipe.partition_seed,
-        )
         config = config.model_copy(
             update={
                 "num_workers": self.native_num_workers,
@@ -174,7 +168,11 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
                 ),
             }
         )
-        return CachedDataset._from_configuration(config, metadata, selection)
+        return CachedDataset._from_sampling_configuration(
+            config,
+            metadata,
+            sampling_snapshot_path(self.config_path, recipe.offset, recipe.population_size),
+        )
 
     def __len__(self) -> int:
         """Expose the loader's finite sample budget for Torch's batch-count calculation."""
@@ -327,6 +325,7 @@ def _prepare_adapter(
     artifacts: ConstructionArtifacts,
 ) -> ReaderAdapter[T]:
     """Publish immutable inputs and prepare compact worker plans without native reader setup."""
+    revision = dataset._inner.metadata_revision()
     config_path = dataset.dump_config(artifacts.directory)
     config = load_configuration(config_path)
     partition = options.resolved_partition()
@@ -345,6 +344,7 @@ def _prepare_adapter(
         if seed is None:
             raise RuntimeError("shuffled partitions require a resolved seed")
         prepare_row_order(config_path, config.row_count, seed)
+    prepare_sampling_snapshots(dataset, config_path, partitions, revision)
     adapter = ReaderAdapter(
         replica,
         options.shuffle,

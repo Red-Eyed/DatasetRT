@@ -352,7 +352,7 @@ def test_worker_setup_avoids_ipc_and_metadata_gather(
     monkeypatch: pytest.MonkeyPatch,
     partition: Literal["split", "replicate"],
 ) -> None:
-    """A selected reader keeps the full mapped owner and only allocates native sampling rows."""
+    """A selected reader retains full mapped metadata and mapped sampling-row owners."""
     frame = dataset.get_metadata().with_columns(pl.lit("x" * 1_000_000).alias("wide"))
 
     def reject_ipc(table: pa.Table) -> bytes:
@@ -378,7 +378,7 @@ def test_worker_setup_avoids_ipc_and_metadata_gather(
         assert snapshot.selection.num_rows == 10
         expected = np.random.default_rng(7).permutation(10)
     else:
-        assert snapshot.selection is None
+        assert snapshot.selection is not None
         expected = np.arange(10)
     np.testing.assert_array_equal(
         worker.get_metadata().get_column("sample_id").to_numpy(),

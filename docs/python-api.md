@@ -520,8 +520,8 @@ construction raises ValueError instead of returning an empty loader.
 
 ``worker_partition=None`` (the default) selects replicate for shuffled
 training and split for sequential reading. Replicate preserves global
-weighted frequencies while retaining full private sampling state in
-each consumer. Ten million f64 weights alone require 80 MB per consumer.
+weighted frequencies. Consumers share immutable mapped sampling columns;
+untouched full populations use an implicit unit-weight representation.
 
 ``worker_partition="split"`` divides active row positions across training
 processes, then their loading workers. Padding may repeat row positions.
@@ -564,7 +564,8 @@ Split populations are fixed for the loader's lifetime.
 Construction saves a config and active metadata Arrow without loading
 payloads or creating a consuming native reader. Parent edits do not change
 snapshots. Workers receive the config path and compact partition instructions,
-map shared snapshot buffers, and build their own native sampling state. They do not query
+map shared metadata and sampling snapshots without rebuilding population-sized
+sampling arrays. They do not query
 distributed groups. With shuffle=True and seed="random", training processes
 agree a random partition seed during construction; construct loaders in
 the same order with the same global budget and batch size on every process.

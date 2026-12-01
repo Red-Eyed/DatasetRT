@@ -180,7 +180,7 @@ loses schema, expands rows into Python objects, or releases buffers still in use
 - [ ] Retain Arrow owners across Python/native views and after source handles
   close; later updates cannot invalidate an existing snapshot.
 - [ ] Map one immutable Arrow snapshot and shuffle permutation per loader;
-  workers allocate selected sampling arrays without gathering metadata columns.
+  workers map parent-validated sampling columns without gathering metadata columns.
 - [ ] Bound original-cache export chunks independently of cache row count.
 - [ ] Forked consumers import Arrow owners directly rather than entering
   inherited Polars thread pools or creating full-table IPC byte buffers.
@@ -527,9 +527,10 @@ other abstractions remain review templates rather than blanket claims of proof.
 | Worker death or interruption hangs cleanup | Real-worker initializer/transform/native errors, death, timeout, partial teardown, and Ctrl-C tests run with independent deadlines under supported contexts. |
 | Rank lengths diverge or remainder exceptions recur | Real DDP tests cover two/four ranks, zero/one/two loading workers, padding/discarding, zero effective budgets, seeded replay, persistent readers, common random partition seeds, and terminal failures. Training uses ordinary DDP without join to conceal unequal lengths. |
 
-Workers now map shared Arrow metadata and a shared shuffle permutation. Native
-indexes, selected physical indices, weights, sampling state, and queues remain
-process-local; replicate mode retains full sampling arrays in every consumer.
+Workers map shared Arrow metadata, original cache indexes, and parent-prepared
+sampling snapshots. Selected physical indices, original weights, and cumulative
+weights are shared within a loader export; cursors and bounded queues remain
+process-local. Untouched unpartitioned populations use implicit unit weights.
 No dataset-scale Python row-object bridge or full-table IPC transport is used.
 The historical smoke measurements below predate shared Arrow mapping.
 
@@ -642,7 +643,7 @@ passes of the same loader, not independent loader construction.
 | `num_workers="auto"`, `persistent_workers="auto"` | Select up to four loading processes from the per-rank CPU budget minus one. A one-CPU budget selects zero and keeps the main-process reader. Auto persistence follows process availability; explicitly disabling it rejects all positive worker counts. |
 | `shuffle=True`, `seed="random"` | Weighted sampling with replacement; randomness is selected once per loader, not once per epoch. Persistence advances draw offsets while retaining the seed. Explicit integers and fixed topology give reproducible fresh loaders. |
 | `samples_per_epoch=None` | Inherits the dataset's configured epoch length at construction, which may be shorter than the population. A short epoch neither reduces the population nor guarantees coverage. |
-| `worker_partition=None` | Shuffled loading defaults to replicate for global weighted sampling; sequential loading defaults to split to avoid duplicate starts. Replicate retains full private sampling state. Explicit split can distort weighted frequencies. |
+| `worker_partition=None` | Shuffled loading defaults to replicate for global weighted sampling; sequential loading defaults to split to avoid duplicate starts. Replicate shares immutable mapped sampling state. Explicit split can distort weighted frequencies. |
 | `batch_size=1`, `drop_last=False` | Keeps incomplete batches; distributed budgets may pad counts. Set batching and tail policy explicitly for training. |
 | `native_num_workers="auto"`, `prefetch_factor="auto"` | Select 1–4 native threads using the same CPU-budget observation as automatic process selection. Auto prefetch resolves to two batches per loading worker or disabled with zero workers. Private buffers multiply across ranks and workers. |
 | `verbose=True` | Log resolved seeds, counts, prefetch, and reader starts/passes; restarted readers report sampling resets. Quiet mode suppresses these events but retains validation errors. |

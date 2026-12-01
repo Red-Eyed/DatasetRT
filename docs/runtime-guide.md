@@ -66,23 +66,33 @@ complete private copy of the table.
 
 Workers map the cache's original `index.bin` files too. Those index pages can be
 shared even across independently constructed loaders reading the same caches.
-For shuffled split loading, workers also map the loader's shared partition-order
-file. Workers open their mappings independently, so this design works with
+Shuffled split construction reads one mapped partition-order file and writes
+each distinct population's sampling snapshot once. Workers open their mappings
+independently, so this design works with
 `spawn`, `fork`, and `forkserver` without inheriting live native readers.
 
 This is file-backed sharing rather than a named shared-memory segment. Separate
 metadata exports have separate backing files, and processes on different hosts
-do not share RAM. Weights, selected sample indices, sampling state, decoded
-records, and prefetched batches still allocate memory per consumer. Explicit
+do not share RAM. Sampling identities, original weights, and cumulative weights
+are also shared through immutable mapped snapshots. Untouched full populations
+use a 64-byte implicit unit-weight snapshot. RNG positions, decoded records, and
+prefetched batches remain private to each consumer. Explicit
 DataFrame operations can also allocate new buffers. Summed process RSS can count
 shared mapped pages more than once; use private/proportional memory measures
 when evaluating the savings.
 
+See the [sampling-memory measurements](sampling-memory.md) for paired worker
+observations and reproduction commands.
+
 ## Account for weights, ordering, and memory
 
 Shuffled loaders default to replicated populations to preserve global weighted
-frequencies. Each consumer retains private sampling state: ten million f64
-weights alone occupy 80 MB per consumer. Split mode partitions active rows and
+frequencies. Consumers of the same prepared population share sampling columns
+instead of rebuilding dense arrays. Explicit snapshots use 32 bytes per selected
+row on disk: source row, physical identity, original weight, and cumulative
+weight. Resident pages can be shared and reclaimed; mmap does not eliminate
+physical RAM use. The source dataset's explicitly supplied metadata and weight
+arrays remain in the parent. Split mode partitions active rows and
 assigns consumer quotas; weighted frequencies can differ from global sampling
 because quotas follow batches rather than partition weight sums.
 
