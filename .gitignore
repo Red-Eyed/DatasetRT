@@ -7,6 +7,8 @@
 !*.lock
 !*.py
 !*.pyi
+!/scripts/check.sh
+!/scripts/check_coverage.sh
 !*.rs
 !*.yml
 !*.yaml

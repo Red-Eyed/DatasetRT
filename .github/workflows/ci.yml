@@ -23,20 +23,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Sync dependencies
-        run: uv sync --python 3.11 --extra dev --locked
       - name: Collect Rust and Python coverage
-        shell: bash
-        run: |
-          cargo llvm-cov show-env --sh > "${RUNNER_TEMP}/coverage-env.sh"
-          # shellcheck source=/dev/null
-          source "${RUNNER_TEMP}/coverage-env.sh"
-          cargo llvm-cov clean --workspace
-          cargo test --locked
-          uv run --python 3.11 --extra dev maturin develop
-          uv run --python 3.11 --extra dev pytest -n 2 --cov --cov-fail-under=90 --cov-precision=2 --cov-report=term-missing --cov-report=xml:coverage-python.xml
-          cargo llvm-cov report --lcov --output-path coverage-rust.lcov
-          cargo llvm-cov report --summary-only
+        run: bash scripts/check_coverage.sh collect
       - name: Save coverage reports
         uses: actions/upload-artifact@v4
         with:
@@ -53,10 +41,7 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
       - name: Enforce Rust coverage threshold
-        shell: bash
-        run: |
-          source "${RUNNER_TEMP}/coverage-env.sh"
-          cargo llvm-cov report --fail-under-lines 90
+        run: bash scripts/check_coverage.sh enforce
 
   checks:
     name: Python 3.11 and Rust stable
@@ -74,35 +59,8 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.11
-        run: uv python install 3.11
-
-      - name: Sync dependencies
-        run: uv sync --python 3.11 --extra dev
-
-      - name: Rust tests
-        run: cargo test
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Build editable extension
-        run: uv run --python 3.11 --extra dev maturin develop
-
-      - name: Ruff format
-        run: uv run --python 3.11 --extra dev ruff format --check dataset_rt tests scripts
-
-      - name: Ruff lint
-        run: uv run --python 3.11 --extra dev ruff check dataset_rt tests scripts
-
-      - name: Precise type policy
-        run: uv run --python 3.11 --extra dev scripts/check_precise_types.py
-
-      - name: Pyrefly
-        run: uv run --python 3.11 --extra dev pyrefly check
-
-      - name: Generated API documentation
-        run: uv run --python 3.11 --extra dev scripts/sync_api_docs.py --check
+      - name: Run shared local checks
+        run: bash scripts/check.sh
 
       - name: Build standard wheel once
         run: uv run --python 3.11 --extra dev maturin build --release --out wheelhouse --interpreter .venv/bin/python

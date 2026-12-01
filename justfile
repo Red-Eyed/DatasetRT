@@ -56,7 +56,11 @@ docs-serve: sync-api-docs
 docs-check: api-docs-check
     uv run --python {{python}} --locked --only-group docs mkdocs build --strict
 
-check: fmt-check lint typecheck api-docs-check docs-check test-rust clippy test-python
+check:
+    bash scripts/check.sh
+
+coverage:
+    bash scripts/check_coverage.sh
 
 smoke: develop
     {{py}} scripts/bench_smoke.py

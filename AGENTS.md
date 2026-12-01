@@ -63,6 +63,33 @@ Do not add temp-file data bridges on hot or scalable paths. Temporary files are 
 
 Defaults must be safe for normal production restarts. Expensive integrity checks such as hashing all shards belong behind explicit `validate_cache=True` configuration.
 
+## Local Validation and Delivery
+
+This is a solo-maintained project. GitHub provides final verification and public
+presence. Do not require feature branches, pull requests, branch protection, or
+merge automation. Work in the current checkout and preserve unrelated changes.
+
+Run local checks before proposing a commit or pushing:
+
+- For code, build, or CI changes, run `just check`. Both this command and GitHub
+  Actions call `scripts/check.sh`.
+- For coverage-sensitive changes or changes to coverage tooling, also run
+  `just coverage`. It calls `scripts/check_coverage.sh`, which CI also uses for
+  collection and threshold enforcement. Uploads remain in GitHub Actions.
+- For prose-only Markdown or agent instruction changes, inspect the diff and
+  run `git diff --check`; skip Rust/Python tests and coverage. For documentation
+  site changes, also run `just docs-check`.
+- Validate changed shell scripts and workflow syntax locally. Fix failures
+  before proposing a commit. Report checks that cannot be reproduced locally;
+  a local pass does not prove Linux or all Python wheel compatibility.
+
+Automate validation and report actual results before proposing a commit. When
+commit or push delivery is authorized, perform it within that scope, following
+the existing commit-message and version policies. Do not use speculative pushes
+to debug CI. After an authorized push, monitor final GitHub checks and report
+the result. Never weaken tests or coverage thresholds to obtain a pass. Only
+the user publishes packages.
+
 ## Development Commands
 
 Environment:
@@ -83,6 +110,7 @@ just test-rust     # run cargo test
 just clippy        # run cargo clippy with warnings denied
 just test-python   # rebuild extension, then run pytest
 just check         # full local validation before commit/release
+just coverage      # shared Rust/Python coverage collection and thresholds
 ```
 
 Focused commands:
@@ -250,7 +278,7 @@ uv run --python 3.11 --extra dev ruff check dataset_rt tests scripts
 just test-python
 ```
 
-Before commit or release, run:
+Before committing code, build, or CI changes, or preparing a release, run:
 
 ```bash
 just check
