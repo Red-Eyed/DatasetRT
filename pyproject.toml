@@ -63,6 +63,7 @@ dev = [
 ]
 
 [tool.coverage.run]
+data_file = "work_dir/coverage/.coverage"
 source = ["dataset_rt"]
 relative_files = true
 patch = ["subprocess"]

@@ -30,14 +30,14 @@ jobs:
         with:
           name: coverage-reports
           path: |
-            coverage-python.xml
-            coverage-rust.lcov
+            work_dir/coverage/coverage-python.xml
+            work_dir/coverage/coverage-rust.lcov
           if-no-files-found: error
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
           use_oidc: true
-          files: coverage-python.xml,coverage-rust.lcov
+          files: work_dir/coverage/coverage-python.xml,work_dir/coverage/coverage-rust.lcov
           disable_search: true
           fail_ci_if_error: true
       - name: Enforce Rust coverage threshold

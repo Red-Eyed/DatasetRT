@@ -9,7 +9,10 @@ case "${1:-check}" in
 esac
 
 # Isolate instrumentation from ordinary builds and source its matching toolchain.
-export CARGO_TARGET_DIR="$PWD/target/coverage"
+coverage_dir="$PWD/work_dir/coverage"
+mkdir -p "$coverage_dir"
+export COVERAGE_FILE="$coverage_dir/.coverage"
+export CARGO_TARGET_DIR="$coverage_dir/target"
 coverage_env="$(cargo llvm-cov show-env --sh)"
 eval "$coverage_env"
 
@@ -18,8 +21,8 @@ if [[ "$mode" != enforce ]]; then
     cargo llvm-cov clean --workspace
     cargo test --locked
     uv run --python 3.11 --extra dev maturin develop
-    uv run --python 3.11 --extra dev pytest -n 2 --cov --cov-fail-under=90 --cov-precision=2 --cov-report=term-missing --cov-report=xml:coverage-python.xml
-    cargo llvm-cov report --lcov --output-path coverage-rust.lcov
+    uv run --python 3.11 --extra dev pytest -n 2 --cov --cov-fail-under=90 --cov-precision=2 --cov-report=term-missing --cov-report="xml:$coverage_dir/coverage-python.xml"
+    cargo llvm-cov report --lcov --output-path "$coverage_dir/coverage-rust.lcov"
     cargo llvm-cov report --summary-only
 fi
 
