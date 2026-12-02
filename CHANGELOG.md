@@ -2,31 +2,31 @@
 
 All notable changes to DatasetRT are documented here.
 
-## 0.6.0rc1
+## 0.6.0
 
 ### Performance
 
 - Reduce `to_torch_dataloader()` worker-private memory by sharing immutable
-  sampling snapshots instead of rebuilding population-sized index, weight, and
-  cumulative-weight arrays in each worker. Untouched full populations use
-  implicit unit weights. Preserve historical seeded draws, weighted and split
-  populations, persistent-worker continuation, and existing cache formats.
-- Build distinct sampling populations once with bounded buffers. Explicit
-  sampling snapshots require additional disk space; parent-owned metadata and
-  shared mapped pages still consume memory.
+  mapped sampling state instead of rebuilding population-sized index, weight,
+  and cumulative-weight arrays in each worker. Untouched full populations use
+  implicit unit weights. Preserve historical seeded draws, explicit weighted,
+  filtered and duplicated populations, split/DDP plans, and persistent-worker
+  continuation. Existing cache formats and public reconstruction exports remain
+  compatible; no cache migration is required.
+- Prepare each distinct sampling population once with bounded working buffers.
+  Explicit sampling snapshots use additional disk space. Parent-owned metadata,
+  resident mapped pages, decoded records, and prefetched batches still use RAM.
 
 ### Documentation
 
-- Add reproducible worker-memory measurements and graphs for 10-million- and
-  30-million-row synthetic populations, including two- and four-worker cases.
+- Add [worker-memory measurements and graphs](docs/sampling-memory.md) for
+  10-million- and 30-million-row synthetic populations, including two- and
+  four-worker cases. These measurements do not establish production throughput.
 
 ### Developers
 
-- Add exact legacy draw comparisons, snapshot corruption and lifetime tests,
-  and metadata-revision checks during loader construction.
-- Correct the DDP acceptance verifier to require empty output from workers
-  with zero sample quotas while retaining continuation checks for active workers.
-- Reserve Git-ignored `work_dir/` for local intermediate outputs.
+- Add `scripts/bench_sampling_memory.py` to compare legacy and mapped worker
+  reconstruction with JSON results, fixed draw budgets, and output-digest checks.
 
 ## 0.5.14
 
