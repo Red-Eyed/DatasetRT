@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 import polars as pl
@@ -35,6 +36,154 @@ RUNTIME = DatasetRuntime(num_workers=4)
 TINY_ID = 671_225_450_407_077_731
 FIVE_ID = 2_462_074_631_277_705_190
 OTHER_ID = 6_424_818_148_262_835_032
+
+
+class InvalidNativeField:
+    """Represent a foreign value that satisfies none of the native scalar contracts."""
+
+
+@dataclass(slots=True)
+class NativeWriterInput:
+    """Supply unvalidated fields to exercise Rust's external configuration boundary."""
+
+    max_shard_bytes: int | InvalidNativeField = 1024
+    prefetch_size: int | InvalidNativeField = 2
+    shard_compression: NoCompression | NativeCompressionInput | InvalidNativeField = field(
+        default_factory=NoCompression
+    )
+    show_progress: bool | InvalidNativeField = False
+    validate_cache: bool | InvalidNativeField = False
+    profiler: WriterProfilerConfig | NativeProfilerInput = field(
+        default_factory=WriterProfilerConfig
+    )
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    ["max_shard_bytes", "prefetch_size", "shard_compression", "show_progress", "validate_cache"],
+)
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_writer_validates_configuration_before_source_access(
+    tmp_path: Path, attribute: str, missing: bool
+) -> None:
+    """Malformed native configuration must fail before creating cache directories."""
+    from dataset_rt._dataset_rt import DatasetRuntime as NativeRuntime
+    from dataset_rt._dataset_rt import write_cache
+
+    config = NativeWriterInput()
+    if missing:
+        delattr(config, attribute)
+    else:
+        setattr(config, attribute, InvalidNativeField())
+    diagnostic = "AttributeError" if missing or attribute == "shard_compression" else "TypeError"
+    with pytest.raises(RuntimeError, match=diagnostic):
+        write_cache(
+            NativeRuntime(1), TinySource(), str(tmp_path), cast("WriterConfig", config), False
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@dataclass(slots=True)
+class NativeCompressionInput:
+    """Represent deliberately untyped compression attributes at the extension boundary."""
+
+    algo: str | InvalidNativeField = "lz4"
+    mode: str | InvalidNativeField = "fast"
+    acceleration: int | InvalidNativeField = 1
+    level: int | InvalidNativeField = 3
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "/absolute", "nested/cache"])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_native_writer_rejects_source_path_components(
+    tmp_path: Path, name: str, as_list: bool
+) -> None:
+    """Source names cannot escape their assigned cache directory or reserve parent paths."""
+    from dataset_rt._dataset_rt import DatasetRuntime as NativeRuntime
+    from dataset_rt._dataset_rt import write_cache
+
+    class InvalidNameSource(TinySource):
+        """Keep valid records behind an invalid source identity."""
+
+    source = InvalidNameSource()
+    source.name = name
+    outcomes = write_cache(
+        NativeRuntime(1),
+        [source] if as_list else source,
+        str(tmp_path),
+        WriterConfig(show_progress=False),
+        False,
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0][0] == "error"
+    assert "CacheSource.name must" in outcomes[0][2]
+    assert not list(tmp_path.iterdir())
+
+
+@dataclass(slots=True)
+class NativeProfilerInput:
+    """Supply profiler fields without allowing Pydantic to hide malformed native inputs."""
+
+    enabled: bool | InvalidNativeField = False
+    path: str = "unused.json"
+
+
+@pytest.mark.parametrize("attribute", ["enabled", "path"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_writer_validates_profiler_configuration(
+    tmp_path: Path, attribute: str, missing: bool
+) -> None:
+    """Malformed profiler fields fail before any cache or profiling artifact is created."""
+    from dataset_rt._dataset_rt import DatasetRuntime as NativeRuntime
+    from dataset_rt._dataset_rt import write_cache
+
+    profiler = NativeProfilerInput()
+    if missing:
+        delattr(profiler, attribute)
+    else:
+        setattr(profiler, attribute, "\ud800" if attribute == "path" else InvalidNativeField())
+    config = NativeWriterInput(profiler=profiler)
+    diagnostic = "AttributeError" if missing else "UnicodeEncodeError|TypeError"
+    with pytest.raises(RuntimeError, match=diagnostic):
+        write_cache(
+            NativeRuntime(1), TinySource(), str(tmp_path), cast("WriterConfig", config), False
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("algo", "mode", "attribute"),
+    [
+        ("lz4", "fast", "algo"),
+        ("lz4", "fast", "mode"),
+        ("lz4", "fast", "acceleration"),
+        ("lz4", "hc", "level"),
+        ("brotli", "brotli", "level"),
+        ("zstd", "zstd", "level"),
+    ],
+)
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_writer_rejects_untyped_compression_fields(
+    tmp_path: Path, algo: str, mode: str, attribute: str, missing: bool
+) -> None:
+    """Codec field extraction errors cannot bypass Rust validation or start a write."""
+    from dataset_rt._dataset_rt import DatasetRuntime as NativeRuntime
+    from dataset_rt._dataset_rt import write_cache
+
+    compression = NativeCompressionInput(algo=algo, mode=mode)
+    if missing:
+        delattr(compression, attribute)
+    else:
+        setattr(compression, attribute, InvalidNativeField())
+    config = NativeWriterInput(shard_compression=compression)
+    diagnostic = "AttributeError" if missing else "TypeError"
+    with pytest.raises(RuntimeError, match=diagnostic):
+        write_cache(
+            NativeRuntime(1), TinySource(), str(tmp_path), cast("WriterConfig", config), False
+        )
+    assert not list(tmp_path.iterdir())
+
+
 MalformedCacheInput: TypeAlias = (
     bytes | tuple[bytes] | tuple[bytes, list[str] | dict[int, str] | dict[str, list[str]]]
 )

@@ -119,3 +119,28 @@ fn publication_sync_failures_retain_completed_cache() -> CacheResult<()> {
     }
     Ok(())
 }
+
+/// Preparing a retry removes stale temporary output while preserving published caches.
+#[test]
+fn retry_paths_preserve_published_data() -> CacheResult<()> {
+    let directory = TestDirectory::new()?;
+    let cache = directory.path().join("cache");
+    let temporary = directory.path().join("tmp").join("cache");
+    fs::create_dir_all(&temporary)?;
+    fs::write(temporary.join("partial"), b"incomplete")?;
+    prepare_cache_paths(&cache, &temporary)?;
+    assert!(!temporary.exists());
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("published"), b"retained")?;
+    fs::create_dir_all(&temporary)?;
+    let error = prepare_cache_paths(&cache, &temporary)
+        .err()
+        .ok_or(CacheError::WorkerFailed)?;
+    assert!(error.to_string().contains(&cache.display().to_string()));
+    assert_eq!(fs::read(cache.join("published"))?, b"retained");
+    assert!(temporary.exists());
+    cleanup_temp_cache(&temporary)?;
+    cleanup_temp_cache(&temporary)?;
+    assert!(!temporary.exists());
+    Ok(())
+}
