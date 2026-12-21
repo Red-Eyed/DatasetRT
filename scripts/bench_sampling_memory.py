@@ -216,6 +216,7 @@ def consume_loader(
         native_num_workers=1,
         multiprocessing_context="spawn",
         prefetch_factor=1,
+        work_dir=ready.parent,
         sample_transform_fn=Observe(ready),
         collate_fn=collate,
         verbose=False,

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import gc
 import json
+import multiprocessing
+import os
 import pickle
+import signal
 import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -16,6 +20,7 @@ import pyarrow as pa
 import pytest
 from polars.testing import assert_frame_equal
 from pydantic import ValidationError
+from torch.utils.data import get_worker_info
 
 from dataset_rt import (
     CachedDataset,
@@ -25,15 +30,16 @@ from dataset_rt import (
     ReaderConfig,
     reconstruction,
 )
+from dataset_rt._dataset_rt import _LoaderArtifacts
 from dataset_rt.config import WriterConfig
-from dataset_rt.integrations.loader import ReaderAdapter
+from dataset_rt.integrations.loader import LocalReader, ReaderAdapter
 from dataset_rt.integrations.loading import ReplicaIdentity, rank_budget
 from dataset_rt.metadata import arrow_metadata
 from dataset_rt.records import MetadataSnapshot
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
+    from multiprocessing.connection import Connection
 
     from dataset_rt.records import CachedSample
 
@@ -267,6 +273,17 @@ def test_temporary_artifacts_follow_active_iterator(dataset: CachedDataset) -> N
     assert not directory.exists()
 
 
+def assert_worker_artifact_lease(worker_id: int) -> None:
+    """Verify Torch startup acquired a native lease before invoking user code."""
+    info = get_worker_info()
+    assert info is not None and info.id == worker_id
+    assert isinstance(info.dataset, ReaderAdapter)
+    state = info.dataset._state
+    assert isinstance(state, LocalReader)
+    assert state.lease is not None
+    assert state.lease.directory == info.dataset.config_path.parent
+
+
 @pytest.mark.parametrize("context", ["fork", "spawn"])
 def test_temporary_artifacts_follow_worker_iterator(
     dataset: CachedDataset, context: Literal["fork", "spawn"]
@@ -278,6 +295,7 @@ def test_temporary_artifacts_follow_worker_iterator(
         multiprocessing_context=context,
         persistent_workers=True,
         collate_fn=collate,
+        worker_init_fn=assert_worker_artifact_lease,
         timeout=15,
     )
     assert isinstance(loader.dataset, ReaderAdapter)
@@ -303,6 +321,109 @@ def test_explicit_work_dir_is_isolated_and_retained(dataset: CachedDataset, tmp_
     del first, second
     gc.collect()
     assert all(path.is_file() for path in paths)
+
+
+def hold_artifact_lease(root: Path, directory: Path | None, control: Connection) -> None:
+    """Hold a parent or worker lease in an independent process until released."""
+    with control:
+        artifacts = (
+            _LoaderArtifacts.create(root, os.geteuid())
+            if directory is None
+            else _LoaderArtifacts.open(directory)
+        )
+        control.send(artifacts.directory)
+        control.recv()
+        del artifacts
+
+
+@pytest.mark.parametrize("context_name", ["fork", "spawn"])
+def test_managed_artifacts_reclaim_after_hard_kill(
+    tmp_path: Path, context_name: Literal["fork", "spawn"]
+) -> None:
+    """An abandoned bundle survives active workers and is reclaimed on the next allocation."""
+    existing = _LoaderArtifacts.create(tmp_path, os.geteuid())
+    context = (
+        multiprocessing.get_context("fork")
+        if context_name == "fork"
+        else multiprocessing.get_context("spawn")
+    )
+    owner_control, owner_child = context.Pipe()
+    worker_control, worker_child = context.Pipe()
+    owner = context.Process(target=hold_artifact_lease, args=(tmp_path, None, owner_child))
+    owner.start()
+    worker = None
+    try:
+        assert owner_control.poll(20)
+        directory = Path(owner_control.recv())
+        artifact = directory / "metadata.arrow"
+        artifact.write_bytes(b"worker input")
+        worker = context.Process(
+            target=hold_artifact_lease, args=(tmp_path, directory, worker_child)
+        )
+        worker.start()
+        assert worker_control.poll(20)
+        assert worker_control.recv() == directory
+
+        owner.kill()
+        owner.join(20)
+        assert owner.exitcode == -signal.SIGKILL
+        live = _LoaderArtifacts.create(tmp_path, os.geteuid())
+        assert artifact.read_bytes() == b"worker input"
+
+        worker_control.send(None)
+        worker.join(20)
+        assert worker.exitcode == 0
+        replacement = _LoaderArtifacts.create(tmp_path, os.geteuid())
+        assert not directory.exists()
+        assert existing.directory.is_dir()
+        assert live.directory.is_dir()
+        assert replacement.directory.is_dir()
+        with pytest.raises(RuntimeError, match="open loader artifacts"):
+            _LoaderArtifacts.open(directory)
+    finally:
+        for process in (owner, worker):
+            if process is not None:
+                if process.is_alive():
+                    process.kill()
+                process.join()
+        for connection in (owner_control, owner_child, worker_control, worker_child):
+            connection.close()
+
+
+def test_managed_artifacts_ignore_unowned_entries(tmp_path: Path) -> None:
+    """Recover interrupted allocation without following links or sweeping legacy directories."""
+    legacy = tmp_path / "dataset-rt-example"
+    legacy.mkdir()
+    initial = _LoaderArtifacts.create(tmp_path, os.geteuid())
+    root = initial.directory.parent
+    interrupted = root / ("loader-" + "0" * 32)
+    interrupted.mkdir()
+    linked = root / ("loader-" + "1" * 32)
+    linked.symlink_to(legacy, target_is_directory=True)
+    unrelated = root / "user-data"
+    unrelated.mkdir()
+
+    other = _LoaderArtifacts.create(tmp_path, os.geteuid())
+    assert not interrupted.exists()
+    assert linked.is_symlink()
+    assert legacy.is_dir()
+    assert unrelated.is_dir()
+    assert initial.directory.is_dir()
+    assert other.directory.is_dir()
+    with pytest.raises(ValueError, match="invalid managed loader directory"):
+        _LoaderArtifacts.open(legacy)
+
+
+def test_managed_artifacts_reject_shared_root(tmp_path: Path) -> None:
+    """Reject an existing root accessible by other users before scanning it."""
+    root = tmp_path / f"dataset-rt-managed-{os.geteuid()}"
+    root.mkdir()
+    root.chmod(0o755)
+    untouched = root / ("loader-" + "0" * 32)
+    untouched.mkdir()
+    with pytest.raises(RuntimeError, match="prepare loader artifacts.*private directory"):
+        _LoaderArtifacts.create(tmp_path, os.geteuid())
+    assert untouched.is_dir()
 
 
 @pytest.mark.parametrize("drop_last,expected", [(False, 334), (True, 320)])
@@ -366,8 +487,6 @@ def test_worker_setup_avoids_ipc_and_metadata_gather(
     )
     assert isinstance(loader.dataset, ReaderAdapter)
     loader.dataset.setup()
-    from dataset_rt.integrations.loader import LocalReader
-
     assert isinstance(loader.dataset._state, LocalReader)
     worker = loader.dataset._state.dataset
     snapshot = worker._reader_recipe().metadata

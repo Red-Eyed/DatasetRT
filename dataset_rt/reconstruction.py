@@ -6,7 +6,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import gettempdir, mkdtemp
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -21,6 +21,7 @@ from pydantic import (
     TypeAdapter,
 )
 
+from dataset_rt._dataset_rt import _LoaderArtifacts
 from dataset_rt.config import ReaderConfig  # noqa: TC001 - Pydantic resolves this model at runtime.
 
 if TYPE_CHECKING:
@@ -28,49 +29,53 @@ if TYPE_CHECKING:
     from dataset_rt.integrations.loading import WorkerPlan
 
 CONFIG_NAME = "dataset.json"
+LOADER_CONFIG_NAME = "loader.json"
 METADATA_NAME = "metadata.arrow"
 ORDER_NAME = "partition-order.npy"
 DIRECTORY_PATH: TypeAdapter[Path] = TypeAdapter(DirectoryPath)
 FILE_PATH: TypeAdapter[Path] = TypeAdapter(FilePath)
 
 
-class DatasetConfiguration(BaseModel):
-    """Validated reconstruction inputs; relative artifact names stay inside the bundle."""
+class ReaderConfiguration(BaseModel):
+    """Validated settings common to exported datasets and private loader bundles."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
-    version: Literal[2] = 2
     cache_paths: tuple[DirectoryPath, ...] = Field(min_length=1)
     reader_config: ReaderConfig
     num_workers: PositiveInt
     epoch_len: PositiveInt
     row_count: PositiveInt
+
+
+class DatasetConfiguration(ReaderConfiguration):
+    """Public reconstruction inputs with a bundled Arrow snapshot."""
+
+    version: Literal[2] = 2
     metadata_file: Literal["metadata.arrow"] = METADATA_NAME
 
 
 @dataclass
 class ConstructionArtifacts:
-    """Parent-owned export lifetime; forked children cannot delete parent artifacts."""
+    """Keep explicit exports and native-managed scratch behind one construction boundary."""
 
     directory: Path
-    pid: int
-    temporary: bool
+    managed: _LoaderArtifacts | None
 
     @classmethod
     def create(cls, work_dir: DirectoryPath | None) -> ConstructionArtifacts:
         """Isolate each loader export without overwriting another loader's snapshot."""
-        root = None if work_dir is None else DIRECTORY_PATH.validate_python(work_dir)
-        return cls(Path(mkdtemp(prefix="dataset-rt-", dir=root)), os.getpid(), work_dir is None)
+        if work_dir is None:
+            managed = _LoaderArtifacts.create(Path(gettempdir()), os.geteuid())
+            return cls(managed.directory, managed)
+        root = DIRECTORY_PATH.validate_python(work_dir)
+        return cls(Path(mkdtemp(prefix="dataset-rt-", dir=root)), None)
 
     def discard(self) -> None:
-        """Remove only this parent's newly allocated artifact directory."""
-        if self.pid == os.getpid():
+        """Roll back this construction's outputs after a handled failure."""
+        if self.managed is None:
             shutil.rmtree(self.directory, ignore_errors=True)
-
-    def __del__(self) -> None:
-        """Keep caller-selected output; release managed output after its last parent owner."""
-        if self.temporary:
-            self.discard()
+        self.managed = None
 
 
 def metadata_ipc(table: pa.Table) -> bytes:
@@ -85,6 +90,23 @@ def load_configuration(path: FilePath) -> DatasetConfiguration:
     """Validate configuration before creating native state or loading payloads."""
     config_path = FILE_PATH.validate_python(path)
     return DatasetConfiguration.model_validate_json(config_path.read_bytes())
+
+
+def dump_loader_configuration(
+    dataset: CachedDataset, directory: Path, row_count: int
+) -> tuple[Path, ReaderConfiguration]:
+    """Write only compact settings for a managed loader that reopens original cache metadata."""
+    config = ReaderConfiguration(
+        cache_paths=dataset._recipe.cache_paths,
+        reader_config=dataset._recipe.reader_config,
+        num_workers=dataset._runtime_num_workers,
+        epoch_len=len(dataset),
+        row_count=row_count,
+    )
+    config_path = directory / LOADER_CONFIG_NAME
+    with config_path.open("x", encoding="utf-8") as stream:
+        stream.write(config.model_dump_json())
+    return config_path, config
 
 
 def load_metadata(path: FilePath, config: DatasetConfiguration) -> pa.Table:

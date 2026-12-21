@@ -352,26 +352,32 @@ are fixed for the loader's lifetime. Repeated passes continue reader streams and
 cursors with zero workers or persistent workers. Reconstruct the loader to
 change metadata, populations, or seeds.
 
-Construction exports active metadata once per loader, in O(rows × columns)
-work, without payload loading or Python row expansion. Plan construction is
+Managed replicated loaders over unedited metadata write a compact configuration
+and use the original caches. When a consumer requests the full metadata table,
+Rust loads it lazily from those caches. Other loaders export active metadata
+once per loader in O(rows × columns) work. Neither path loads payloads or expands
+rows into Python objects. Plan construction is
 O(workers); each serialized adapter is O(workers + config path), independent
 of metadata width. Sending all plans to every worker is O(workers²) small
 descriptors in aggregate. Native setup happens on consumption or before `worker_init_fn`
 and is reused in its process. Native handles are excluded from serialization.
 
-`work_dir=None` creates a managed temporary artifact directory. The parent loader
-and active iterators retain its owner; it is removed when their dataset is
-released. An existing DirectoryPath creates an isolated subdirectory retained for
-inspection or reconstruction. Concurrent loaders never overwrite each other.
-Keep snapshots immutable and accessible to all consumers. Hard parent termination
-can leave temporary artifacts behind.
+`work_dir=None` creates a directory in a per-user DatasetRT temporary root.
+The loader and its iterators retain a native process lease, and workers acquire
+their own before opening artifacts. The normal parent release removes the
+directory once it can be locked exclusively. The next managed allocation scans
+that root for unlocked directories, including bundles abandoned after a hard
+kill. An existing DirectoryPath creates an isolated subdirectory retained for
+inspection or reconstruction. Keep explicit snapshots immutable and accessible
+to all consumers.
 
-Metadata column buffers are mapped from one immutable Arrow snapshot and shared
-by consumers on the same host. Original cache export uses mapped input and chunks
+Exported metadata column buffers are mapped from one immutable Arrow snapshot
+and shared by consumers on the same host. Original cache export uses mapped input and chunks
 of at most 65,536 rows, bounding transient serialization memory by chunk metadata
 size. The parent validates each distinct sampling population and writes its
 immutable snapshot with bounded buffers. Shuffled splits read one mapped O(rows)
 permutation during preparation, preserving the historical population ordering.
+Managed loaders discard that permutation after building their sampling snapshots.
 
 Workers map sampling columns directly rather than reconstructing physical-index,
 weight, and cumulative-weight vectors. Explicit snapshots store four contiguous
@@ -395,10 +401,8 @@ through iterators and Arrow row views. Worker setup checks headers and lengths;
 parent-validated columns must remain immutable, just like cache files. This is
 an internal loader artifact, not a new payload cache format or public config
 version. Public `dump_config()`/`from_config()` Arrow bundles remain compatible.
-Loader construction still exports the combined metadata Arrow file; this change
-removes derived worker arrays, not the export's disk space or O(rows × columns)
-preparation work. A source dataset with explicit edits still owns its accepted
-in-memory arrays in the parent.
+A source dataset with explicit edits still owns its accepted in-memory arrays in
+the parent and exports the accepted Arrow view for its consumers.
 
 Metadata descriptors scale with record batches. Cache indexes share mapped pages
 from their original files. Explicitly requesting a selected metadata DataFrame

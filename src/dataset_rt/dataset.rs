@@ -56,7 +56,7 @@ enum ActiveMetadata {
     Table(ActiveMetadataTable),
     Snapshot {
         sampling: Arc<SamplingSnapshot>,
-        metadata: ArrowMetadata,
+        metadata: Option<ArrowMetadata>,
     },
 }
 
@@ -176,6 +176,17 @@ impl PyCachedDataset {
         Ok(guard.metadata_revision)
     }
 
+    /// Return the physical row count when a full loader can reopen metadata from its caches.
+    fn original_sampling_population(&self) -> PyResult<Option<usize>> {
+        let guard = self
+            .inner
+            .mutable
+            .lock()
+            .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
+        let count = self.inner.total_samples;
+        Ok((uses_original_metadata(&guard.active) && count as u64 <= 1_u64 << 53).then_some(count))
+    }
+
     /// Build one parent-owned population artifact; workers never reconstruct its dense arrays.
     #[pyo3(signature = (path, offset, length, order=None, revision=None))]
     fn export_sampling_snapshot(
@@ -207,7 +218,7 @@ impl PyCachedDataset {
             )
             .into_py_err());
         }
-        let implicit = matches!(guard.active, ActiveMetadata::Full)
+        let implicit = uses_original_metadata(&guard.active)
             && offset == 0
             && length == count
             && order.is_none()
@@ -271,26 +282,36 @@ impl PyCachedDataset {
     }
 
     /// Open parent-validated immutable sampling columns without scanning or copying their rows.
+    #[pyo3(signature = (path, metadata))]
     fn open_sampling_snapshot<'py>(
         &self,
         py: Python<'py>,
         path: &str,
-        metadata: &Bound<'_, PyCapsule>,
+        metadata: Option<&Bound<'_, PyCapsule>>,
     ) -> PyResult<Option<Bound<'py, PyCapsule>>> {
         let sampling = Arc::new(
             SamplingSnapshot::open(std::path::Path::new(path)).map_err(CacheError::into_py_err)?,
         );
-        let mut metadata = import_table(metadata)?;
-        if metadata.len() != sampling.source_len() {
+        let mut metadata = metadata.map(import_table).transpose()?;
+        let rows = metadata
+            .as_ref()
+            .map_or(self.inner.total_samples, ArrowMetadata::len);
+        if rows != sampling.source_len() {
             return Err(CacheError::InvalidInput(format!(
                 "sampling snapshot metadata row count mismatch: expected {}, actual {}",
                 sampling.source_len(),
-                metadata.len()
+                rows
             ))
             .into_py_err());
         }
         let selection_export =
             if let Some(selection) = sampling.selection().map_err(CacheError::into_py_err)? {
+                let source = metadata.take().ok_or_else(|| {
+                    CacheError::InvalidInput(
+                        "explicit sampling snapshot requires exported metadata".to_string(),
+                    )
+                    .into_py_err()
+                })?;
                 let batch = arrow_array::RecordBatch::try_from_iter([(
                     "row_index",
                     Arc::new(selection.clone()) as arrow_array::ArrayRef,
@@ -299,12 +320,12 @@ impl PyCachedDataset {
                 let exported = ArrowMetadata::new(batch.schema(), vec![batch])
                     .map_err(CacheError::into_py_err)?
                     .export(py)?;
-                metadata = metadata.select_snapshot(selection);
+                metadata = Some(source.select_snapshot(selection));
                 Some(exported)
             } else {
                 None
             };
-        if selection_export.is_none() && metadata.len() != sampling.len() {
+        if selection_export.is_none() && rows != sampling.len() {
             return Err(CacheError::InvalidInput(
                 "sampling snapshot metadata row count mismatch".to_string(),
             )
@@ -397,7 +418,7 @@ impl DatasetState {
     fn export_metadata_arrow(&self, path: &std::path::Path) -> CacheResult<usize> {
         let guard = self.mutable.lock().map_err(|_| CacheError::WorkerFailed)?;
         match &guard.active {
-            ActiveMetadata::Full => {
+            ActiveMetadata::Full | ActiveMetadata::Snapshot { metadata: None, .. } => {
                 write_samples_metadata_file(
                     path,
                     self.caches.as_ref(),
@@ -406,7 +427,10 @@ impl DatasetState {
                 )?;
                 Ok(self.total_samples)
             }
-            ActiveMetadata::Snapshot { metadata, .. } => {
+            ActiveMetadata::Snapshot {
+                metadata: Some(metadata),
+                ..
+            } => {
                 metadata.write_file(path)?;
                 Ok(metadata.len())
             }
@@ -578,8 +602,11 @@ impl DatasetState {
         let mut guard = self.mutable.lock().map_err(|_| CacheError::WorkerFailed)?;
         match &guard.active {
             ActiveMetadata::Table(active) => Ok(active.metadata.clone()),
-            ActiveMetadata::Snapshot { metadata, .. } => Ok(metadata.clone()),
-            ActiveMetadata::Full => {
+            ActiveMetadata::Snapshot {
+                metadata: Some(metadata),
+                ..
+            } => Ok(metadata.clone()),
+            ActiveMetadata::Full | ActiveMetadata::Snapshot { metadata: None, .. } => {
                 if guard.original_metadata.is_none() {
                     guard.original_metadata = Some(build_samples_metadata(
                         self.caches.as_ref(),
@@ -606,6 +633,14 @@ impl DatasetState {
             &self.schema,
         )
     }
+}
+
+/// Identify physical-order, unit-weight populations backed directly by immutable caches.
+fn uses_original_metadata(active: &ActiveMetadata) -> bool {
+    matches!(
+        active,
+        ActiveMetadata::Full | ActiveMetadata::Snapshot { metadata: None, .. }
+    )
 }
 
 impl MutableDatasetState {

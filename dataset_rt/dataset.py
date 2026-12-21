@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from torch.utils.data import DataLoader
 
     from dataset_rt.config import ReaderConfig
-    from dataset_rt.reconstruction import DatasetConfiguration
+    from dataset_rt.reconstruction import DatasetConfiguration, ReaderConfiguration
 
 T = TypeVar("T")
 BatchT = TypeVar("BatchT")
@@ -180,7 +180,7 @@ class CachedDataset:
 
     @classmethod
     def _from_sampling_configuration(
-        cls, config: DatasetConfiguration, metadata: pa.Table, sampling_path: Path
+        cls, config: ReaderConfiguration, metadata: pa.Table | None, sampling_path: Path
     ) -> CachedDataset:
         """Open immutable parent sampling state without restoring population-sized vectors."""
         dataset = cls._load(
@@ -192,18 +192,18 @@ class CachedDataset:
         import pyarrow as pa
 
         selection_capsule = dataset._inner.open_sampling_snapshot(
-            str(sampling_path), metadata.__arrow_c_stream__()
+            str(sampling_path), None if metadata is None else metadata.__arrow_c_stream__()
         )
-        selection = (
-            None
-            if selection_capsule is None
-            else pa.RecordBatchReader._import_from_c_capsule(selection_capsule).read_all()
-        )
-        dataset._recipe = replace(
-            dataset._recipe,
-            sample_count=config.row_count,
-            metadata=MetadataSnapshot(metadata, selection),
-        )
+        if metadata is not None:
+            selection = (
+                None
+                if selection_capsule is None
+                else pa.RecordBatchReader._import_from_c_capsule(selection_capsule).read_all()
+            )
+            dataset._recipe = replace(
+                dataset._recipe,
+                metadata=MetadataSnapshot(metadata, selection),
+            )
         dataset.set_epoch_len(config.epoch_len)
         return dataset
 
@@ -501,22 +501,23 @@ class CachedDataset:
         Explicit persistent_workers=True requires positive loading workers.
         Split populations are fixed for the loader's lifetime.
 
-        Construction saves a config and active metadata Arrow without loading
-        payloads or creating a consuming native reader. Parent edits do not change
-        snapshots. Workers receive the config path and compact partition instructions,
-        map shared metadata and sampling snapshots without rebuilding population-sized
-        sampling arrays. They do not query
-        distributed groups. With shuffle=True and seed="random", training processes
+        Construction saves a config without loading payloads or creating a
+        consuming native reader. Managed replicated loaders over unedited
+        metadata reopen the original caches. Other loaders save an Arrow snapshot.
+        Parent edits do not change snapshots. Workers receive the config path and
+        compact partition instructions and map shared sampling snapshots without
+        rebuilding population-sized arrays. They do not query distributed groups.
+        With shuffle=True and seed="random", training processes
         agree a random partition seed during construction; construct loaders in
         the same order with the same global budget and batch size on every process.
         Each worker uses a distinct derived sampling seed.
 
         ``work_dir`` is an existing directory for exported construction artifacts.
         Each loader creates its own subdirectory there, retained for inspection
-        or reconstruction. None creates a managed temporary directory, removed
-        when the parent loader and its active iterators release their dataset.
-        Keep artifacts immutable and accessible to every consuming process.
-        A hard process kill can leave temporary artifacts behind.
+        or reconstruction. None creates a managed temporary directory. OS locks
+        protect it while its loader, iterators, or workers still need it. After
+        a hard kill, the next managed loader allocation reclaims abandoned
+        directories once their last process has exited.
         Native setup happens on first consumption, or before worker_init_fn in
         each worker. num_workers="auto" selects up to four Torch processes from
         the CPU budget per local rank minus one; a one-CPU budget selects zero.

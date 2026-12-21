@@ -1,4 +1,5 @@
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import NamedTuple
 
 from typing_extensions import CapsuleType
@@ -15,6 +16,14 @@ class CacheWriteRecord(NamedTuple):
 
 class DatasetRuntime:
     def __init__(self, num_workers: int) -> None: ...
+
+class _LoaderArtifacts:
+    @staticmethod
+    def create(temporary_root: Path, uid: int) -> _LoaderArtifacts: ...
+    @staticmethod
+    def open(directory: Path) -> _LoaderArtifacts: ...
+    @property
+    def directory(self) -> Path: ...
 
 class CachedDataset:
     def __init__(
@@ -39,6 +48,7 @@ class CachedDataset:
     def metadata_arrow(self) -> CapsuleType: ...
     def export_metadata_arrow(self, path: str) -> int: ...
     def metadata_revision(self) -> int: ...
+    def original_sampling_population(self) -> int | None: ...
     def export_sampling_snapshot(
         self,
         path: str,
@@ -47,7 +57,9 @@ class CachedDataset:
         order: CapsuleType | None = None,
         revision: int | None = None,
     ) -> None: ...
-    def open_sampling_snapshot(self, path: str, metadata: CapsuleType) -> CapsuleType | None: ...
+    def open_sampling_snapshot(
+        self, path: str, metadata: CapsuleType | None
+    ) -> CapsuleType | None: ...
     def update_metadata_arrow(
         self, metadata: CapsuleType, selection: CapsuleType | None = None
     ) -> None: ...
