@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-from dataclasses import dataclass
-from pathlib import Path
-from tempfile import gettempdir, mkdtemp
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -21,61 +17,33 @@ from pydantic import (
     TypeAdapter,
 )
 
-from dataset_rt._dataset_rt import _LoaderArtifacts
 from dataset_rt.config import ReaderConfig  # noqa: TC001 - Pydantic resolves this model at runtime.
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from dataset_rt.dataset import CachedDataset
     from dataset_rt.integrations.loading import WorkerPlan
 
 CONFIG_NAME = "dataset.json"
-LOADER_CONFIG_NAME = "loader.json"
 METADATA_NAME = "metadata.arrow"
 ORDER_NAME = "partition-order.npy"
 DIRECTORY_PATH: TypeAdapter[Path] = TypeAdapter(DirectoryPath)
 FILE_PATH: TypeAdapter[Path] = TypeAdapter(FilePath)
 
 
-class ReaderConfiguration(BaseModel):
-    """Validated settings common to exported datasets and private loader bundles."""
+class DatasetConfiguration(BaseModel):
+    """Validated reconstruction inputs; relative artifact names stay inside the bundle."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
+    version: Literal[2] = 2
     cache_paths: tuple[DirectoryPath, ...] = Field(min_length=1)
     reader_config: ReaderConfig
     num_workers: PositiveInt
     epoch_len: PositiveInt
     row_count: PositiveInt
-
-
-class DatasetConfiguration(ReaderConfiguration):
-    """Public reconstruction inputs with a bundled Arrow snapshot."""
-
-    version: Literal[2] = 2
-    metadata_file: Literal["metadata.arrow"] = METADATA_NAME
-
-
-@dataclass
-class ConstructionArtifacts:
-    """Keep explicit exports and native-managed scratch behind one construction boundary."""
-
-    directory: Path
-    managed: _LoaderArtifacts | None
-
-    @classmethod
-    def create(cls, work_dir: DirectoryPath | None) -> ConstructionArtifacts:
-        """Isolate each loader export without overwriting another loader's snapshot."""
-        if work_dir is None:
-            managed = _LoaderArtifacts.create(Path(gettempdir()), os.geteuid())
-            return cls(managed.directory, managed)
-        root = DIRECTORY_PATH.validate_python(work_dir)
-        return cls(Path(mkdtemp(prefix="dataset-rt-", dir=root)), None)
-
-    def discard(self) -> None:
-        """Roll back this construction's outputs after a handled failure."""
-        if self.managed is None:
-            shutil.rmtree(self.directory, ignore_errors=True)
-        self.managed = None
+    metadata_file: Literal["metadata.arrow"] | None = METADATA_NAME
 
 
 def metadata_ipc(table: pa.Table) -> bytes:
@@ -92,25 +60,10 @@ def load_configuration(path: FilePath) -> DatasetConfiguration:
     return DatasetConfiguration.model_validate_json(config_path.read_bytes())
 
 
-def dump_loader_configuration(
-    dataset: CachedDataset, directory: Path, row_count: int
-) -> tuple[Path, ReaderConfiguration]:
-    """Write only compact settings for a managed loader that reopens original cache metadata."""
-    config = ReaderConfiguration(
-        cache_paths=dataset._recipe.cache_paths,
-        reader_config=dataset._recipe.reader_config,
-        num_workers=dataset._runtime_num_workers,
-        epoch_len=len(dataset),
-        row_count=row_count,
-    )
-    config_path = directory / LOADER_CONFIG_NAME
-    with config_path.open("x", encoding="utf-8") as stream:
-        stream.write(config.model_dump_json())
-    return config_path, config
-
-
 def load_metadata(path: FilePath, config: DatasetConfiguration) -> pa.Table:
     """Map immutable Arrow buffers shared across processes without decoding a private table."""
+    if config.metadata_file is None:
+        raise ValueError("dataset export requires an Arrow metadata snapshot")
     config_path = FILE_PATH.validate_python(path)
     metadata_path = FILE_PATH.validate_python(config_path.parent / config.metadata_file)
     with pa.memory_map(str(metadata_path), "r") as source:
@@ -213,7 +166,9 @@ def _sync_file(path: Path) -> None:
         os.fsync(stream.fileno())
 
 
-def dump_configuration(dataset: CachedDataset, path: DirectoryPath) -> FilePath:
+def dump_configuration(
+    dataset: CachedDataset, path: DirectoryPath, *, allow_original: bool = False
+) -> FilePath:
     """Publish config last in an exclusively owned directory; never overwrite an export."""
     directory = DIRECTORY_PATH.validate_python(path).resolve()
     config_path = directory / CONFIG_NAME
@@ -224,18 +179,23 @@ def dump_configuration(dataset: CachedDataset, path: DirectoryPath) -> FilePath:
     if any(target.exists() for target in targets):
         raise FileExistsError("dataset export already exists; choose an unused directory")
     try:
-        row_count = dataset._inner.export_metadata_arrow(str(pending_metadata))
+        row_count, exported = dataset._inner.export_metadata_arrow(
+            str(pending_metadata), allow_original
+        )
         config = DatasetConfiguration(
             cache_paths=tuple(cache.resolve() for cache in dataset._recipe.cache_paths),
             reader_config=dataset._recipe.reader_config,
             num_workers=dataset._runtime_num_workers,
             epoch_len=len(dataset),
             row_count=row_count,
+            metadata_file=METADATA_NAME if exported else None,
         )
-        _sync_file(pending_metadata)
+        if exported:
+            _sync_file(pending_metadata)
         pending_config.write_text(config.model_dump_json(indent=2), encoding="utf-8")
         _sync_file(pending_config)
-        pending_metadata.replace(metadata_path)
+        if exported:
+            pending_metadata.replace(metadata_path)
         pending_config.replace(config_path)
     except BaseException:
         for target in targets:

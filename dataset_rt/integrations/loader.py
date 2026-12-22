@@ -6,6 +6,8 @@ import os
 import pickle
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
+from tempfile import gettempdir
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
@@ -23,11 +25,10 @@ from dataset_rt.integrations.loading import (
     worker_budgets,
 )
 from dataset_rt.reconstruction import (
-    LOADER_CONFIG_NAME,
+    DIRECTORY_PATH,
     ORDER_NAME,
-    ConstructionArtifacts,
-    ReaderConfiguration,
-    dump_loader_configuration,
+    DatasetConfiguration,
+    dump_configuration,
     load_configuration,
     load_metadata,
     prepare_row_order,
@@ -68,7 +69,6 @@ class LocalReader:
     pid: int
     dataset: CachedDataset
     stream: Iterator[CachedSample]
-    lease: _LoaderArtifacts | None
 
 
 class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
@@ -86,7 +86,6 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
         config_path: FilePath,
         verbose: bool = True,
         persistent_workers: bool = False,
-        managed: bool = False,
     ) -> None:
         """Store immutable inputs; construction neither reads nor creates native state."""
         self.replica = replica
@@ -99,8 +98,7 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
         self.config_path = config_path
         self.verbose = verbose
         self.persistent_workers = persistent_workers
-        self.managed = managed
-        self._artifacts: ConstructionArtifacts | None = None
+        self._artifacts: _LoaderArtifacts | None = None
         self._state: PendingReader | EmptyPartition | LocalReader = PendingReader()
 
     def setup(self) -> None:
@@ -117,11 +115,10 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
             self._state = EmptyPartition(os.getpid())
             self._log_reader_event("reader_empty", recipe)
             return
-        lease = None
-        if self.managed and (get_worker_info() is not None or self._artifacts is None):
-            lease = _LoaderArtifacts.open(self.config_path.parent)
+        if self._artifacts is None or get_worker_info() is not None:
+            self._artifacts = _LoaderArtifacts.open(self.config_path.parent)
         dataset = self._create_dataset(recipe)
-        self._state = LocalReader(os.getpid(), dataset, iter(dataset), lease)
+        self._state = LocalReader(os.getpid(), dataset, iter(dataset))
         self._log_reader_event("reader_started", recipe)
 
     def _log_reader_event(self, event: str, recipe: WorkerPlan) -> None:
@@ -166,13 +163,8 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
         """Build process-owned native state from mapped immutable inputs and validated quotas."""
         from dataset_rt.dataset import CachedDataset
 
-        if self.config_path.name == LOADER_CONFIG_NAME:
-            config = ReaderConfiguration.model_validate_json(self.config_path.read_bytes())
-            metadata = None
-        else:
-            exported = load_configuration(self.config_path)
-            config = exported
-            metadata = load_metadata(self.config_path, exported)
+        config = load_configuration(self.config_path)
+        metadata = None if config.metadata_file is None else load_metadata(self.config_path, config)
         config = config.model_copy(
             update={
                 "num_workers": self.native_num_workers,
@@ -231,7 +223,6 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
             self.config_path,
             self.verbose,
             self.persistent_workers,
-            self.managed,
         )
 
 
@@ -252,7 +243,7 @@ class WorkerInitializer:
 
 
 def prepare_partitions(
-    config: ReaderConfiguration,
+    config: DatasetConfiguration,
     replica: ReplicaIdentity,
     *,
     num_workers: int,
@@ -338,21 +329,15 @@ def _prepare_adapter(
     sample_count: int,
     rank_samples: int,
     transform: Callable[[CachedSample], T] | None,
-    artifacts: ConstructionArtifacts,
+    artifacts: _LoaderArtifacts,
 ) -> ReaderAdapter[T]:
     """Publish immutable inputs and prepare compact worker plans without native reader setup."""
     revision = dataset._inner.metadata_revision()
     partition = options.resolved_partition()
-    population = (
-        dataset._inner.original_sampling_population()
-        if artifacts.managed is not None and partition == "replicate"
-        else None
+    config_path = dump_configuration(
+        dataset, artifacts.directory, allow_original=artifacts.managed and partition == "replicate"
     )
-    if population is None:
-        config_path = dataset.dump_config(artifacts.directory)
-        config = load_configuration(config_path)
-    else:
-        config_path, config = dump_loader_configuration(dataset, artifacts.directory, population)
+    config = load_configuration(config_path)
     partitions = prepare_partitions(
         config,
         replica,
@@ -369,7 +354,7 @@ def _prepare_adapter(
             raise RuntimeError("shuffled partitions require a resolved seed")
         prepare_row_order(config_path, config.row_count, seed)
     prepare_sampling_snapshots(dataset, config_path, partitions, revision)
-    if artifacts.managed is not None and options.shuffle and partition == "split":
+    if artifacts.managed and options.shuffle and partition == "split":
         (config_path.parent / ORDER_NAME).unlink()
     adapter = ReaderAdapter(
         replica,
@@ -382,7 +367,6 @@ def _prepare_adapter(
         config_path,
         verbose=options.verbose,
         persistent_workers=workers.persistent,
-        managed=artifacts.managed is not None,
     )
     adapter._artifacts = artifacts
     return adapter
@@ -482,7 +466,8 @@ def make_dataloader(
                 "shuffle=True, or one active consumer."
             )
     resolved_seed = common_seed(replica, options.shuffle, options.resolved_seed())
-    artifacts = ConstructionArtifacts.create(work_dir)
+    root = Path(gettempdir()) if work_dir is None else DIRECTORY_PATH.validate_python(work_dir)
+    artifacts = _LoaderArtifacts.create(root, os.geteuid(), work_dir is None)
     try:
         adapter = _prepare_adapter(
             dataset,

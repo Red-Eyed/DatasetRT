@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import gc
 import json
-import multiprocessing
-import os
 import pickle
-import signal
 import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -30,7 +26,6 @@ from dataset_rt import (
     ReaderConfig,
     reconstruction,
 )
-from dataset_rt._dataset_rt import _LoaderArtifacts
 from dataset_rt.config import WriterConfig
 from dataset_rt.integrations.loader import LocalReader, ReaderAdapter
 from dataset_rt.integrations.loading import ReplicaIdentity, rank_budget
@@ -39,7 +34,7 @@ from dataset_rt.records import MetadataSnapshot
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from multiprocessing.connection import Connection
+    from pathlib import Path
 
     from dataset_rt.records import CachedSample
 
@@ -204,7 +199,9 @@ def test_failed_export_cleans_only_owned_files(
     assert tuple(directory.iterdir()) == (sentinel,)
 
 
-@pytest.mark.parametrize("corruption", ["metadata", "config", "rows", "version", "parquet"])
+@pytest.mark.parametrize(
+    "corruption", ["metadata", "config", "rows", "version", "parquet", "source"]
+)
 def test_broken_artifacts_fail_clearly(
     dataset: CachedDataset, tmp_path: Path, corruption: str
 ) -> None:
@@ -216,10 +213,11 @@ def test_broken_artifacts_fail_clearly(
         (directory / "metadata.arrow").unlink()
     elif corruption == "config":
         config.write_text("invalid", encoding="utf-8")
-    elif corruption == "parquet":
+    elif corruption in ("parquet", "source"):
         data = json.loads(config.read_bytes())
-        data["version"] = 1
-        data["metadata_file"] = "metadata.parquet"
+        if corruption == "parquet":
+            data["version"] = 1
+        data["metadata_file"] = "metadata.parquet" if corruption == "parquet" else None
         config.write_text(json.dumps(data), encoding="utf-8")
     else:
         data = json.loads(config.read_bytes())
@@ -278,10 +276,10 @@ def assert_worker_artifact_lease(worker_id: int) -> None:
     info = get_worker_info()
     assert info is not None and info.id == worker_id
     assert isinstance(info.dataset, ReaderAdapter)
-    state = info.dataset._state
-    assert isinstance(state, LocalReader)
-    assert state.lease is not None
-    assert state.lease.directory == info.dataset.config_path.parent
+    artifacts = info.dataset._artifacts
+    assert artifacts is not None
+    assert not artifacts.managed
+    assert artifacts.directory == info.dataset.config_path.parent
 
 
 @pytest.mark.parametrize("context", ["fork", "spawn"])
@@ -321,139 +319,6 @@ def test_explicit_work_dir_is_isolated_and_retained(dataset: CachedDataset, tmp_
     del first, second
     gc.collect()
     assert all(path.is_file() for path in paths)
-
-
-def hold_artifact_lease(root: Path, directory: Path | None, control: Connection) -> None:
-    """Hold a parent or worker lease in an independent process until released."""
-    with control:
-        artifacts = (
-            _LoaderArtifacts.create(root, os.geteuid())
-            if directory is None
-            else _LoaderArtifacts.open(directory)
-        )
-        control.send(artifacts.directory)
-        control.recv()
-        del artifacts
-
-
-@pytest.mark.parametrize("context_name", ["fork", "spawn"])
-def test_managed_artifacts_reclaim_after_hard_kill(
-    tmp_path: Path, context_name: Literal["fork", "spawn"]
-) -> None:
-    """An abandoned bundle survives active workers and is reclaimed on the next allocation."""
-    existing = _LoaderArtifacts.create(tmp_path, os.geteuid())
-    context = (
-        multiprocessing.get_context("fork")
-        if context_name == "fork"
-        else multiprocessing.get_context("spawn")
-    )
-    owner_control, owner_child = context.Pipe()
-    worker_control, worker_child = context.Pipe()
-    owner = context.Process(target=hold_artifact_lease, args=(tmp_path, None, owner_child))
-    owner.start()
-    worker = None
-    try:
-        assert owner_control.poll(20)
-        directory = Path(owner_control.recv())
-        artifact = directory / "metadata.arrow"
-        artifact.write_bytes(b"worker input")
-        worker = context.Process(
-            target=hold_artifact_lease, args=(tmp_path, directory, worker_child)
-        )
-        worker.start()
-        assert worker_control.poll(20)
-        assert worker_control.recv() == directory
-
-        owner.kill()
-        owner.join(20)
-        assert owner.exitcode == -signal.SIGKILL
-        live = _LoaderArtifacts.create(tmp_path, os.geteuid())
-        assert artifact.read_bytes() == b"worker input"
-
-        worker_control.send(None)
-        worker.join(20)
-        assert worker.exitcode == 0
-        replacement = _LoaderArtifacts.create(tmp_path, os.geteuid())
-        assert not directory.exists()
-        assert existing.directory.is_dir()
-        assert live.directory.is_dir()
-        assert replacement.directory.is_dir()
-        with pytest.raises(RuntimeError, match="open loader artifacts"):
-            _LoaderArtifacts.open(directory)
-    finally:
-        for process in (owner, worker):
-            if process is not None:
-                if process.is_alive():
-                    process.kill()
-                process.join()
-        for connection in (owner_control, owner_child, worker_control, worker_child):
-            connection.close()
-
-
-def test_managed_artifacts_ignore_unowned_entries(tmp_path: Path) -> None:
-    """Recover interrupted allocation without following links or sweeping legacy directories."""
-    legacy = tmp_path / "dataset-rt-example"
-    legacy.mkdir()
-    initial = _LoaderArtifacts.create(tmp_path, os.geteuid())
-    root = initial.directory.parent
-    interrupted = root / ("loader-" + "0" * 32)
-    interrupted.mkdir()
-    linked = root / ("loader-" + "1" * 32)
-    linked.symlink_to(legacy, target_is_directory=True)
-    unrelated = root / "user-data"
-    unrelated.mkdir()
-
-    other = _LoaderArtifacts.create(tmp_path, os.geteuid())
-    assert not interrupted.exists()
-    assert linked.is_symlink()
-    assert legacy.is_dir()
-    assert unrelated.is_dir()
-    assert initial.directory.is_dir()
-    assert other.directory.is_dir()
-    with pytest.raises(ValueError, match="invalid managed loader directory"):
-        _LoaderArtifacts.open(legacy)
-
-
-def test_managed_artifacts_reject_shared_root(tmp_path: Path) -> None:
-    """Reject an existing root accessible by other users before scanning it."""
-    root = tmp_path / f"dataset-rt-managed-{os.geteuid()}"
-    root.mkdir()
-    root.chmod(0o755)
-    untouched = root / ("loader-" + "0" * 32)
-    untouched.mkdir()
-    with pytest.raises(RuntimeError, match="prepare loader artifacts.*private directory"):
-        _LoaderArtifacts.create(tmp_path, os.geteuid())
-    assert untouched.is_dir()
-
-
-def test_managed_artifacts_report_malformed_lease(tmp_path: Path) -> None:
-    """Report an unreadable lease without deleting its bundle or disrupting a live loader."""
-    active = _LoaderArtifacts.create(tmp_path, os.geteuid())
-    damaged = active.directory.parent / ("loader-" + "0" * 32)
-    lease = damaged / ".lease"
-    lease.mkdir(parents=True)
-    artifact = damaged / "metadata.arrow"
-    artifact.write_bytes(b"retained until the lease can be checked")
-
-    with pytest.raises(RuntimeError, match="reclaim loader artifacts") as error:
-        _LoaderArtifacts.create(tmp_path, os.geteuid())
-    assert str(damaged) in str(error.value)
-    assert artifact.is_file()
-    assert active.directory.is_dir()
-
-    lease.rmdir()
-    replacement = _LoaderArtifacts.create(tmp_path, os.geteuid())
-    assert not damaged.exists()
-    assert active.directory.is_dir()
-    assert replacement.directory.is_dir()
-
-
-def test_managed_artifacts_report_missing_temporary_root(tmp_path: Path) -> None:
-    """Retain context if the system removes the temporary root before allocation."""
-    missing = tmp_path / "missing"
-    with pytest.raises(RuntimeError, match="prepare loader artifacts") as error:
-        _LoaderArtifacts.create(missing, os.geteuid())
-    assert str(missing) in str(error.value)
 
 
 @pytest.mark.parametrize("drop_last,expected", [(False, 334), (True, 320)])

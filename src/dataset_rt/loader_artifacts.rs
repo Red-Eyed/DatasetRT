@@ -12,45 +12,35 @@ use crate::types::{CacheError, CacheResult};
 
 const REGISTRY: &str = ".registry";
 const LEASE: &str = ".lease";
+const ROOT_PREFIX: &str = "dataset-rt-managed-";
 const BUNDLE_PREFIX: &str = "loader-";
+
+enum Lifetime {
+    Managed { lease: File, pid: u32 },
+    Worker { _lease: File },
+    Export { pid: u32 },
+    Released,
+}
 
 #[pyclass(name = "_LoaderArtifacts", module = "dataset_rt._dataset_rt")]
 pub(crate) struct LoaderArtifacts {
     directory: PathBuf,
-    lease: Option<File>,
-    owner_pid: Option<u32>,
+    lifetime: Lifetime,
 }
 
 #[pymethods]
 impl LoaderArtifacts {
-    /// Reclaim abandoned bundles before registering a new parent lease.
+    /// Reserve a private bundle and reclaim abandoned managed bundles when applicable.
     #[staticmethod]
-    fn create(mut temporary_root: PathBuf, uid: u32) -> PyResult<Self> {
-        temporary_root.push(format!("dataset-rt-managed-{uid}"));
+    fn create(root: PathBuf, uid: u32, managed: bool) -> PyResult<Self> {
         // Keep Python-managed fork from inheriting a transient registry descriptor.
-        create_bundle(&temporary_root, uid).map_err(|error| {
-            error
-                .context(format!(
-                    "prepare loader artifacts in {}",
-                    temporary_root.display()
-                ))
-                .into_py_err()
-        })
+        Self::allocate(root, uid, managed).map_err(CacheError::into_py_err)
     }
 
-    /// Reserve the bundle for this worker before it opens any artifact paths.
+    /// Acquire a lease for managed bundles before the worker opens their artifacts.
     #[staticmethod]
-    fn open(directory: PathBuf) -> PyResult<Self> {
-        let lease = open_lease(&directory).map_err(|error| {
-            error
-                .context(format!("open loader artifacts in {}", directory.display()))
-                .into_py_err()
-        })?;
-        Ok(Self {
-            directory,
-            lease: Some(lease),
-            owner_pid: None,
-        })
+    fn open(directory: PathBuf) -> PyResult<Option<Self>> {
+        Self::acquire(directory).map_err(CacheError::into_py_err)
     }
 
     /// Return the directory while this object retains the process lease.
@@ -58,16 +48,75 @@ impl LoaderArtifacts {
     fn directory(&self) -> &Path {
         &self.directory
     }
+
+    /// Distinguish transient scratch from explicit reconstruction exports.
+    #[getter]
+    fn managed(&self) -> bool {
+        matches!(self.lifetime, Lifetime::Managed { .. })
+    }
+
+    /// Roll back this construction's directory after an error.
+    fn discard(&mut self) {
+        self.release(true);
+    }
+}
+
+impl LoaderArtifacts {
+    /// Keep directory allocation and error reporting independent of the Python binding.
+    fn allocate(mut root: PathBuf, uid: u32, managed: bool) -> CacheResult<Self> {
+        let result = if managed {
+            root.push(format!("{ROOT_PREFIX}{uid}"));
+            create_bundle(&root, uid)
+        } else {
+            allocate_directory(&root, "dataset-rt-").map(|directory| Self {
+                directory,
+                lifetime: Lifetime::Export {
+                    pid: std::process::id(),
+                },
+            })
+        };
+        result.map_err(|error| {
+            error.context(format!("prepare loader artifacts in {}", root.display()))
+        })
+    }
+
+    /// Open the lease only when the path names a managed bundle.
+    fn acquire(directory: PathBuf) -> CacheResult<Option<Self>> {
+        let Some(root) = bundle_root(&directory) else {
+            return Ok(None);
+        };
+        let lease = open_lease(root, &directory).map_err(|error| {
+            error.context(format!("open loader artifacts in {}", directory.display()))
+        })?;
+        Ok(Some(Self {
+            directory,
+            lifetime: Lifetime::Worker { _lease: lease },
+        }))
+    }
+
+    /// Close inherited leases without unlocking the parent or removing its files.
+    fn release(&mut self, discard: bool) {
+        let current = std::process::id();
+        match std::mem::replace(&mut self.lifetime, Lifetime::Released) {
+            Lifetime::Managed { lease, pid } => {
+                drop(lease);
+                if pid == current {
+                    // Another process can still hold a lease. The next allocation retries.
+                    let _ = remove_owned_bundle(&self.directory);
+                }
+            }
+            Lifetime::Export { pid } if discard && pid == current => {
+                let _ = remove_bundle(&self.directory);
+            }
+            Lifetime::Worker { .. } | Lifetime::Export { .. } | Lifetime::Released => {}
+        }
+    }
 }
 
 impl Drop for LoaderArtifacts {
-    /// Close the inherited descriptor without unlocking the parent's lease after fork.
+    /// Release managed scratch while preserving caller-owned exports.
     fn drop(&mut self) {
-        drop(self.lease.take());
-        if self.owner_pid == Some(std::process::id()) {
-            // A worker can still hold the directory. The next allocation retries cleanup.
-            let _ = remove_owned_bundle(&self.directory);
-        }
+        self.release(false);
     }
 }
 
@@ -108,12 +157,7 @@ fn create_bundle(root: &Path, uid: u32) -> CacheResult<LoaderArtifacts> {
             })?;
         }
     }
-    let mut id = [0; 16];
-    OsRng.try_fill_bytes(&mut id).map_err(|error| {
-        CacheError::NativeFailure(format!("allocate unique loader directory: {error}"))
-    })?;
-    let directory = root.join(format!("{BUNDLE_PREFIX}{}", hex::encode(id)));
-    DirBuilder::new().mode(0o700).create(&directory)?;
+    let directory = allocate_directory(root, BUNDLE_PREFIX)?;
     let lease = OpenOptions::new()
         .read(true)
         .write(true)
@@ -123,9 +167,22 @@ fn create_bundle(root: &Path, uid: u32) -> CacheResult<LoaderArtifacts> {
     lease.lock_shared()?;
     Ok(LoaderArtifacts {
         directory,
-        lease: Some(lease),
-        owner_pid: Some(std::process::id()),
+        lifetime: Lifetime::Managed {
+            lease,
+            pid: std::process::id(),
+        },
     })
+}
+
+/// Reserve an exclusive directory with OS randomness across process creation modes.
+fn allocate_directory(root: &Path, prefix: &str) -> CacheResult<PathBuf> {
+    let mut id = [0; 16];
+    OsRng.try_fill_bytes(&mut id).map_err(|error| {
+        CacheError::NativeFailure(format!("allocate unique loader directory: {error}"))
+    })?;
+    let directory = root.join(format!("{prefix}{}", hex::encode(id)));
+    DirBuilder::new().mode(0o700).create(&directory)?;
+    Ok(directory)
 }
 
 /// Recognize only the bundle names reserved by this registry.
@@ -136,8 +193,8 @@ fn is_bundle_name(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Hold the registry while opening the shared lease so a sweep cannot race the open.
-fn open_lease(directory: &Path) -> CacheResult<File> {
-    let registry = File::open(bundle_root(directory)?.join(REGISTRY))?;
+fn open_lease(root: &Path, directory: &Path) -> CacheResult<File> {
+    let registry = File::open(root.join(REGISTRY))?;
     registry.lock_shared()?;
     let lease = File::open(directory.join(LEASE))?;
     lease.lock_shared()?;
@@ -146,20 +203,25 @@ fn open_lease(directory: &Path) -> CacheResult<File> {
 
 /// Serialize eager parent cleanup with other allocations and worker admission.
 fn remove_owned_bundle(directory: &Path) -> CacheResult<()> {
+    let root = bundle_root(directory)
+        .ok_or_else(|| CacheError::InvalidInput("invalid managed loader directory".into()))?;
     let registry = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(bundle_root(directory)?.join(REGISTRY))?;
+        .open(root.join(REGISTRY))?;
     registry.lock()?;
     reclaim(directory)
 }
 
-/// Reject paths that lack the managed bundle layout.
-fn bundle_root(directory: &Path) -> CacheResult<&Path> {
+/// Identify managed bundles without probing a caller-owned export.
+fn bundle_root(directory: &Path) -> Option<&Path> {
+    let root = directory.parent()?;
+    let uid = root.file_name()?.to_str()?.strip_prefix(ROOT_PREFIX)?;
+    uid.parse::<u32>().ok()?;
     directory
-        .parent()
-        .filter(|_| directory.file_name().is_some_and(is_bundle_name))
-        .ok_or_else(|| CacheError::InvalidInput("invalid managed loader directory".into()))
+        .file_name()
+        .is_some_and(is_bundle_name)
+        .then_some(root)
 }
 
 /// Remove only a bundle with no live lease, including interrupted registration.
@@ -187,3 +249,6 @@ fn remove_bundle(directory: &Path) -> io::Result<()> {
         outcome => outcome,
     }
 }
+
+#[cfg(test)]
+mod tests;

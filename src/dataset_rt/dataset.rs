@@ -159,10 +159,10 @@ impl PyCachedDataset {
             .export(py)
     }
 
-    /// Write an explicit immutable construction artifact without building whole-table IPC bytes.
-    fn export_metadata_arrow(&self, path: &str) -> PyResult<usize> {
+    /// Return the metadata row count and whether it requires a bundled Arrow file.
+    fn export_metadata_arrow(&self, path: &str, allow_original: bool) -> PyResult<(usize, bool)> {
         self.inner
-            .export_metadata_arrow(std::path::Path::new(path))
+            .export_metadata_arrow(std::path::Path::new(path), allow_original)
             .map_err(CacheError::into_py_err)
     }
 
@@ -174,17 +174,6 @@ impl PyCachedDataset {
             .lock()
             .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
         Ok(guard.metadata_revision)
-    }
-
-    /// Return the physical row count when a full loader can reopen metadata from its caches.
-    fn original_sampling_population(&self) -> PyResult<Option<usize>> {
-        let guard = self
-            .inner
-            .mutable
-            .lock()
-            .map_err(|_| CacheError::WorkerFailed.into_py_err())?;
-        let count = self.inner.total_samples;
-        Ok((uses_original_metadata(&guard.active) && count as u64 <= 1_u64 << 53).then_some(count))
     }
 
     /// Build one parent-owned population artifact; workers never reconstruct its dense arrays.
@@ -414,10 +403,20 @@ impl PyCachedDataset {
 }
 
 impl DatasetState {
-    /// Stream original cache batches or the accepted active view into an exclusively owned file.
-    fn export_metadata_arrow(&self, path: &std::path::Path) -> CacheResult<usize> {
+    /// Stream an immutable Arrow export unless the loader can reopen the original caches.
+    fn export_metadata_arrow(
+        &self,
+        path: &std::path::Path,
+        allow_original: bool,
+    ) -> CacheResult<(usize, bool)> {
         let guard = self.mutable.lock().map_err(|_| CacheError::WorkerFailed)?;
-        match &guard.active {
+        if allow_original
+            && uses_original_metadata(&guard.active)
+            && self.total_samples as u64 <= 1_u64 << 53
+        {
+            return Ok((self.total_samples, false));
+        }
+        let rows = match &guard.active {
             ActiveMetadata::Full | ActiveMetadata::Snapshot { metadata: None, .. } => {
                 write_samples_metadata_file(
                     path,
@@ -425,20 +424,21 @@ impl DatasetState {
                     self.cache_offsets.as_ref(),
                     &self.schema,
                 )?;
-                Ok(self.total_samples)
+                self.total_samples
             }
             ActiveMetadata::Snapshot {
                 metadata: Some(metadata),
                 ..
             } => {
                 metadata.write_file(path)?;
-                Ok(metadata.len())
+                metadata.len()
             }
             ActiveMetadata::Table(active) => {
                 active.metadata.write_file(path)?;
-                Ok(active.metadata.len())
+                active.metadata.len()
             }
-        }
+        };
+        Ok((rows, true))
     }
 
     /// Schedule one bounded read on the runtime pool without changing mutable dataset state.

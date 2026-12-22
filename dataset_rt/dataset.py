@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from torch.utils.data import DataLoader
 
     from dataset_rt.config import ReaderConfig
-    from dataset_rt.reconstruction import DatasetConfiguration, ReaderConfiguration
+    from dataset_rt.reconstruction import DatasetConfiguration
 
 T = TypeVar("T")
 BatchT = TypeVar("BatchT")
@@ -180,7 +180,7 @@ class CachedDataset:
 
     @classmethod
     def _from_sampling_configuration(
-        cls, config: ReaderConfiguration, metadata: pa.Table | None, sampling_path: Path
+        cls, config: DatasetConfiguration, metadata: pa.Table | None, sampling_path: Path
     ) -> CachedDataset:
         """Open immutable parent sampling state without restoring population-sized vectors."""
         dataset = cls._load(
