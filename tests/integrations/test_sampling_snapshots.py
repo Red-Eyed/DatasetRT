@@ -10,6 +10,7 @@ from torch.utils.data import get_worker_info
 
 from dataset_rt import CacheInput, CacheWriteSuccess, DatasetRuntime, ReaderConfig, WriterConfig
 from dataset_rt.dataset import CachedDataset
+from dataset_rt.integrations import loader as loader_module
 from dataset_rt.integrations.loader import ReaderAdapter
 from dataset_rt.reconstruction import (
     load_configuration,
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from dataset_rt import CachedSample
+    from dataset_rt.integrations.loading import WorkerPlan
     from dataset_rt.records import MetadataSnapshot
 
 
@@ -82,6 +84,7 @@ def test_worker_draws_match_legacy_reconstruction(
     kind: str,
     partition: Literal["replicate", "split"],
     workers: int,
+    tmp_path: Path,
 ) -> None:
     """Compare each consumer's continued draws to the unchanged legacy reconstruction path."""
     if kind != "original":
@@ -104,8 +107,11 @@ def test_worker_draws_match_legacy_reconstruction(
     )
     adapter = loader.dataset
     assert isinstance(adapter, ReaderAdapter)
-    config = load_configuration(adapter.config_path)
-    metadata = load_metadata(adapter.config_path, config)
+    export = tmp_path / "reference"
+    export.mkdir()
+    reference_path = dataset.dump_config(export)
+    config = load_configuration(reference_path)
+    metadata = load_metadata(reference_path, config)
     actual = [draw for _ in range(2) for batch in loader for draw in batch]
     for plan in adapter.partitions:
         selected = select_population(
@@ -131,6 +137,12 @@ def test_worker_draws_match_legacy_reconstruction(
     )
     if kind == "original" and partition == "replicate":
         assert [path.stat().st_size for path in artifacts] == [64]
+        assert not (adapter.config_path.parent / "metadata.arrow").exists()
+        worker = adapter._create_dataset(adapter.partitions[0])
+        assert worker.get_metadata().equals(dataset.get_metadata())
+    else:
+        assert (adapter.config_path.parent / "metadata.arrow").is_file()
+    assert not (adapter.config_path.parent / "partition-order.npy").exists()
 
 
 def test_worker_setup_bypasses_metadata_vector_restore(
@@ -211,6 +223,10 @@ def test_bad_snapshot_inputs_preserve_existing_dataset(
     dataset._inner.export_sampling_snapshot(str(path), 0, count)
     with pytest.raises(ValueError, match="expected 74, actual 1"):
         dataset._inner.open_sampling_snapshot(str(path), metadata.slice(0, 1).__arrow_c_stream__())
+    explicit = tmp_path / "explicit.bin"
+    dataset._inner.export_sampling_snapshot(str(explicit), 1, count - 1)
+    with pytest.raises(ValueError, match="explicit sampling snapshot requires exported metadata"):
+        dataset._inner.open_sampling_snapshot(str(explicit), None)
     assert dataset.get_metadata().to_arrow().equals(metadata)
     assert not list(tmp_path.glob("*.partial"))
 
@@ -252,18 +268,22 @@ def test_reexport_preserves_original_weights_and_old_iterators(
     assert [(draw.cache, draw.sample) for batch in nested for draw in batch] == expected
 
 
+@pytest.mark.parametrize("edited", [False, True])
 def test_metadata_update_during_export_cannot_mix_snapshots(
-    dataset: CachedDataset, monkeypatch: pytest.MonkeyPatch
+    dataset: CachedDataset, monkeypatch: pytest.MonkeyPatch, edited: bool
 ) -> None:
-    """Abort construction when metadata changes after the Arrow export was captured."""
-    original = CachedDataset.dump_config
+    """Abort both compact and Arrow loader construction if metadata changes during preparation."""
+    if edited:
+        dataset.update_metadata(dataset.get_metadata())
+    original = loader_module.prepare_sampling_snapshots
 
-    def update_after_export(self: CachedDataset, path: Path) -> Path:
+    def update_after_export(
+        source: CachedDataset, path: Path, plans: tuple[WorkerPlan, ...], revision: int
+    ) -> None:
         """Inject a same-length weight update between metadata and sampling exports."""
-        exported = original(self, path)
-        self.update_metadata(self.get_metadata().with_columns(pl.lit(2.0).alias("weight")))
-        return exported
+        source.update_metadata(source.get_metadata().with_columns(pl.lit(2.0).alias("weight")))
+        original(source, path, plans, revision)
 
-    monkeypatch.setattr(CachedDataset, "dump_config", update_after_export)
+    monkeypatch.setattr(loader_module, "prepare_sampling_snapshots", update_after_export)
     with pytest.raises(ValueError, match="metadata changed during loader construction"):
         dataset.to_torch_dataloader(num_workers=0, samples_per_epoch=8, verbose=False)
