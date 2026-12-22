@@ -426,6 +426,36 @@ def test_managed_artifacts_reject_shared_root(tmp_path: Path) -> None:
     assert untouched.is_dir()
 
 
+def test_managed_artifacts_report_malformed_lease(tmp_path: Path) -> None:
+    """Report an unreadable lease without deleting its bundle or disrupting a live loader."""
+    active = _LoaderArtifacts.create(tmp_path, os.geteuid())
+    damaged = active.directory.parent / ("loader-" + "0" * 32)
+    lease = damaged / ".lease"
+    lease.mkdir(parents=True)
+    artifact = damaged / "metadata.arrow"
+    artifact.write_bytes(b"retained until the lease can be checked")
+
+    with pytest.raises(RuntimeError, match="reclaim loader artifacts") as error:
+        _LoaderArtifacts.create(tmp_path, os.geteuid())
+    assert str(damaged) in str(error.value)
+    assert artifact.is_file()
+    assert active.directory.is_dir()
+
+    lease.rmdir()
+    replacement = _LoaderArtifacts.create(tmp_path, os.geteuid())
+    assert not damaged.exists()
+    assert active.directory.is_dir()
+    assert replacement.directory.is_dir()
+
+
+def test_managed_artifacts_report_missing_temporary_root(tmp_path: Path) -> None:
+    """Retain context if the system removes the temporary root before allocation."""
+    missing = tmp_path / "missing"
+    with pytest.raises(RuntimeError, match="prepare loader artifacts") as error:
+        _LoaderArtifacts.create(missing, os.geteuid())
+    assert str(missing) in str(error.value)
+
+
 @pytest.mark.parametrize("drop_last,expected", [(False, 334), (True, 320)])
 def test_global_budget_warns_only_in_rank_zero(drop_last: bool, expected: int) -> None:
     """The 1000/3/32 example gives identical quotas with one adjustment warning."""
