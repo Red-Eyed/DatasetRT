@@ -53,8 +53,8 @@ pip install dataset-rt
 
 The cache stores serialized bytes and metadata. Your training project supplies
 decoding and transforms. For custom sampling, each training rank supplies its
-sampler and each loading process opens readers through the factory. The
-installed package exposes this guide through `help(dataset_rt)`.
+sampler and each loading process opens readers through the factory.
+`help(dataset_rt)` gives the package purpose and documentation link.
 
 [Python API reference](https://red-eyed.github.io/DatasetRT/python-api/) ·
 [Runnable custom sampler examples](https://red-eyed.github.io/DatasetRT/pytorch-dataloader/#use-a-custom-sampler)

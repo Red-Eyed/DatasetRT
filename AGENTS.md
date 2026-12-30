@@ -225,12 +225,12 @@ When changing writer runtime:
 
 When changing Python API:
 
-- Treat the installed wheel in a downstream ML project as the primary discovery
-  surface for developers and coding agents. Make the library's purpose, public
-  imports, and choice of entry point discoverable through the package docstring
-  and the README used for package metadata. Keep affected type annotations and
-  runnable examples in sync. Verify discoverability from an installed wheel
-  outside the checkout.
+- Design public API documentation for developers and coding agents with only
+  the installed wheel in a downstream ML project. Use the package docstring for
+  the library's purpose and a stable documentation link. Put entry-point
+  selection in the published README and exact signatures in the generated API
+  reference. Keep each API docstring focused on its own behavioral contract.
+  Verify discovery from an installed wheel outside the checkout.
 - Keep Python as orchestration and ergonomics, not authoritative runtime state.
 - Prefer Polars expressions and Arrow/typed buffers over Python row loops.
 - Keep `Path` at API edges and pass strings only where the Rust extension requires them.

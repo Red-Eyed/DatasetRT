@@ -1,21 +1,11 @@
-"""Reuse preprocessed training records across experiments.
+"""Reuse preprocessed training data across machine learning experiments.
 
-Use DatasetRuntime.from_cache_sources() to build or reuse caches from an
-iterable of CacheInput records. Use DatasetRuntime.cached_dataset() to open
-existing caches. DatasetRT stores serialized bytes and sample metadata.
-Application code decodes the bytes and builds training inputs.
+DatasetRT stores serialized records and queryable metadata in immutable
+on-disk caches. It handles indexed reads and bounded prefetching while
+applications control decoding and how training examples are assembled.
 
-Choose an entry point for the training job.
-
-- CachedDataset iterates stored records and supports metadata filtering,
-  weighting, and built-in sampling. Use its to_torch_dataloader() for batches.
-- KeyedDataset builds a logical example from a caller-defined key. Give it a
-  reader factory, then pass your sampler to to_torch_dataloader(sampler=...).
-- CachedDataset.get_item() reads one physical record. Use get_items() with
-  SampleRef values to read an ordered group of records.
-
-PyTorch is optional. The Python API guide and runnable examples are linked
-from https://red-eyed.github.io/DatasetRT/.
+Find guides, the public API reference, and runnable examples at
+https://red-eyed.github.io/DatasetRT/.
 """
 
 from dataset_rt.api import (
