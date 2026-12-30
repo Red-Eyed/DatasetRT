@@ -142,3 +142,34 @@ fn failed_worker_reports_reader_stage() -> CacheResult<()> {
     assert!(iterator.next().is_none());
     Ok(())
 }
+
+/// If the remaining explicit selection is unavailable, cancel the outstanding window.
+#[test]
+fn incomplete_explicit_selection_cancels_pending_reads() -> CacheResult<()> {
+    let mut iterator = completed_window(4)?;
+    iterator.plan = EpochPlan::Explicit(vec![0, 1, 2]);
+    assert!(matches!(iterator.next(), Some(Ok(sample)) if sample.sample_id.as_u64() == 0));
+    assert!(
+        matches!(iterator.next(), Some(Err(error)) if error.to_string().contains("missing planned sample at sequence 3"))
+    );
+    assert!(iterator.cancelled.load(Ordering::Acquire));
+    assert!(iterator.next().is_none());
+    Ok(())
+}
+
+/// A result channel that loses its producers must terminate incomplete iteration.
+#[test]
+fn disconnected_result_channel_cancels_the_reader() -> CacheResult<()> {
+    let mut iterator = completed_window(3)?;
+    for _ in 0..3 {
+        iterator.output.recv()??;
+    }
+    let (unrelated_sender, _) = bounded(1)?;
+    iterator.output_sender = unrelated_sender;
+    assert!(
+        matches!(iterator.next(), Some(Err(error)) if error.to_string().contains("reader result channel disconnected"))
+    );
+    assert!(iterator.cancelled.load(Ordering::Acquire));
+    assert!(iterator.next().is_none());
+    Ok(())
+}

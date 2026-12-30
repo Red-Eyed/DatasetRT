@@ -530,17 +530,23 @@ def test_duplicate_identity_error_identifies_both_paths(
     assert str(copied) in message
 
 
-def test_schema_error_identifies_differing_column(diagnostic_cache: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("different_count", [False, True])
+def test_schema_error_identifies_conflicting_caches(
+    diagnostic_cache: Path, tmp_path: Path, different_count: bool
+) -> None:
     """Schema conflicts report the offending column without dumping every column."""
 
     class OtherSource:
-        """Supply a cache with a distinct primitive metadata type."""
+        """Supply a cache with an incompatible metadata schema."""
 
         name = "other"
 
         def __iter__(self) -> Iterator[CacheInput]:
-            """Keep the name stable while changing its metadata type."""
-            yield CacheInput(b"other", {"index": "text", "split": "train"})
+            """Change either the column count or one primitive type."""
+            if different_count:
+                yield CacheInput(b"other", {"index": 0})
+            else:
+                yield CacheInput(b"other", {"index": "text", "split": "train"})
 
     result = RUNTIME.write_cache(
         OtherSource(), tmp_path, writer_config=WriterConfig(show_progress=False)
@@ -551,9 +557,12 @@ def test_schema_error_identifies_differing_column(diagnostic_cache: Path, tmp_pa
     message = str(caught.value)
     assert str(diagnostic_cache) in message
     assert str(result.path) in message
-    assert "index" in message
-    assert "Int" in message
-    assert "String" in message
+    if different_count:
+        assert "2 columns" in message and "1 columns" in message
+    else:
+        assert "index" in message
+        assert "Int" in message
+        assert "String" in message
 
 
 def test_record_read_error_identifies_sample_and_address(diagnostic_cache: Path) -> None:
@@ -584,6 +593,8 @@ def test_bulk_read_failure_preserves_identity_and_allows_retry(diagnostic_cache:
     original = shard_path.read_bytes()
     shard_path.write_bytes(b"")
 
+    with pytest.raises(RuntimeError, match=r"sample_id=0"):
+        dataset.get_item(*ref)
     with pytest.raises(RuntimeError, match=r"reader worker sequence 0.*sample_id=0") as error:
         dataset.get_items([ref, ref])
     assert str(shard_path) in str(error.value)

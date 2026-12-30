@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 import polars as pl
 import pytest
 from pydantic import ValidationError
+from typing_extensions import override
 
 import dataset_rt.api as dataset_rt_api
 import dataset_rt.integrations.torch as torch_integration
@@ -572,6 +574,12 @@ def test_get_item_does_not_advance_shuffled_draws(
     assert sample_indices(shuffled_five_dataset) == sample_indices(reference)
 
 
+def test_cached_dataset_requires_a_cache_path() -> None:
+    """Reject missing inputs before creating any cache read tasks."""
+    with pytest.raises(ValueError, match="requires at least one cache path"):
+        RUNTIME.cached_dataset([], reader_config=ReaderConfig(seed=9))
+
+
 def test_get_items_reads_ordered_groups_beyond_prefetch(tmp_path: Path) -> None:
     """Repeated, sparse requests keep order across caches independently of active rows."""
 
@@ -645,6 +653,22 @@ def test_get_items_preflights_group_and_preserves_shuffled_draws(
         shuffled_five_dataset.get_item(*requested)
     ]
     assert sample_indices(shuffled_five_dataset) == sample_indices(reference)
+
+
+def test_get_items_reports_impossible_group_size(
+    tiny_dataset: dataset_rt_api.CachedDataset,
+) -> None:
+    """A sequence that overstates its capacity must raise rather than abort the process."""
+
+    class OversizedGroup(tuple[SampleRef, ...]):
+        @override
+        def __len__(self) -> int:
+            """Advertise a length that cannot fit in a native selection buffer."""
+            return sys.maxsize
+
+    with pytest.raises(MemoryError, match="cannot allocate .* sample references"):
+        tiny_dataset.get_items(OversizedGroup())
+    assert tiny_dataset.get_items([SampleRef(TINY_ID, 0)]) == [tiny_dataset.get_item(TINY_ID, 0)]
 
 
 def test_get_item_reads_sparse_samples_across_many_rows_and_caches(tmp_path: Path) -> None:
