@@ -21,6 +21,7 @@ from dataset_rt import (
     NoCompression,
     ReaderConfig,
     RecordCompression,
+    SampleRef,
     WriterConfig,
     Zstd,
 )
@@ -570,6 +571,25 @@ def test_record_read_error_identifies_sample_and_address(diagnostic_cache: Path)
     assert "sample_id=0" in message
     assert str(shard_path) in message
     assert "offset 0" in message
+
+
+def test_bulk_read_failure_preserves_identity_and_allows_retry(diagnostic_cache: Path) -> None:
+    """A failed worker read cancels its group and leaves the pool usable."""
+    dataset = RUNTIME.cached_dataset(
+        [diagnostic_cache], reader_config=ReaderConfig(seed=1, shuffle=False, prefetch_size=1)
+    )
+    sample = next(iter(dataset))
+    ref = SampleRef(sample.cache_id, sample.sample_id)
+    shard_path = diagnostic_cache / "shards" / "000000.bin"
+    original = shard_path.read_bytes()
+    shard_path.write_bytes(b"")
+
+    with pytest.raises(RuntimeError, match=r"reader worker sequence 0.*sample_id=0") as error:
+        dataset.get_items([ref, ref])
+    assert str(shard_path) in str(error.value)
+
+    shard_path.write_bytes(original)
+    assert dataset.get_items([ref, ref]) == [sample, sample]
 
 
 @pytest.mark.parametrize(

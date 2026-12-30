@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from dataset_rt.config import ReaderConfig
     from dataset_rt.reconstruction import DatasetConfiguration
+    from dataset_rt.records import SampleRef
 
 T = TypeVar("T")
 BatchT = TypeVar("BatchT")
@@ -264,6 +265,21 @@ class CachedDataset:
             cache_id, sample_id
         )
         return CachedSample(data, metadata, resolved_cache_id, resolved_sample_id)
+
+    def get_items(self, refs: Sequence[SampleRef], /) -> list[CachedSample]:
+        """Read a finite group of physical samples in request order.
+
+        Identical references produce repeated results. Empty input returns an
+        empty list. Reads are independent of active metadata and sampling cursors.
+        Rust validates the full group before it submits bounded read jobs.
+        The returned list contains the entire group, so size each request for the
+        memory available to the caller.
+
+        Raises:
+            TypeError: If a reference is malformed or either ID is not a plain integer.
+            IndexError: If a reference contains an out-of-range or unknown ID.
+        """
+        return [CachedSample(*sample) for sample in self._inner.get_items(refs)]
 
     def set_epoch_len(self, epoch_len: int) -> None:
         """Set how many samples each future iterator emits before stopping.

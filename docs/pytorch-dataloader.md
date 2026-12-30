@@ -141,3 +141,34 @@ Additional PyTorch options can be passed with
 completion order and can affect reproducibility. The installed PyTorch version
 must support the supplied options. Keys matching explicit helper arguments,
 `dataset`, `sampler`, or `batch_sampler` are rejected.
+
+## Use a custom sampler
+
+Create a `dataset_rt.KeyedDataset(open_dataset)` for caller-defined example keys.
+The factory receives a runtime and returns a reader with `__getitem__` for those
+keys. Pass a sized rank-local `sampler` to `dataset.to_torch_dataloader()`.
+A key can be an integer or an importable, picklable record with the
+information needed to build one example. Each loading process opens its own
+readers through the factory and keeps them across epochs.
+
+The sampler runs in the training rank and owns example order, rank assignment,
+and epoch changes. Budget equal training steps across DDP ranks using each
+sampler's length, batch size, and dropping policy. To make epoch changes visible
+to persistent workers, carry the epoch or its seed in each key. PyTorch may
+request keys ahead of consumption.
+
+Use `CachedDataset.get_item()` for individual or dependent reads and
+`CachedDataset.get_items()` for a finite ordered group of physical references.
+Two standalone examples use two CPU ranks and two spawned loading workers per
+rank. Each creates its own fixture caches.
+
+- [Temporal windows](https://github.com/Red-Eyed/DatasetRT/blob/main/examples/temporal_windows.py)
+  uses a sampler that chooses a group of physical rows per example.
+- [Dependent lookups](https://github.com/Red-Eyed/DatasetRT/blob/main/examples/dependent_lookup.py)
+  uses a sampler that chooses the starting record. The worker reads its contents
+  to decide which records to read next.
+
+```bash
+uv run --python 3.11 --extra dev examples/temporal_windows.py
+uv run --python 3.11 --extra dev examples/dependent_lookup.py
+```
