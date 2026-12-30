@@ -2,6 +2,26 @@
 
 All notable changes to DatasetRT are documented here.
 
+## 0.7.0
+
+### New Features
+
+- Build training examples from caller-defined keys with
+  `KeyedDataset.to_torch_dataloader(sampler=...)`. Each training rank supplies
+  its sampler, and each loading worker opens its own readers through the
+  caller's factory. Existing `CachedDataset` loaders support the same built-in
+  sampling policies. [#3](https://github.com/Red-Eyed/DatasetRT/pull/3)
+- Read groups of physical records with `CachedDataset.get_items()` and
+  `SampleRef`. Reads preserve request order and duplicates, use bounded native
+  prefetching, and work with existing caches.
+
+### Documentation
+
+- Add standalone distributed examples for [temporal windows](examples/temporal_windows.py)
+  and [dependent lookups](examples/dependent_lookup.py).
+- Explain how to choose a public entry point in the published README. Installed
+  package help describes DatasetRT's purpose and links to the documentation.
+
 ## 0.6.0
 
 ### Performance
