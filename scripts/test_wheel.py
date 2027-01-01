@@ -16,7 +16,7 @@ def main() -> None:
     """Stage test inputs only; subprocess imports must resolve into the selected environment."""
     with tempfile.TemporaryDirectory(prefix="datasetrt-wheel-tests-") as temporary:
         directory = Path(temporary)
-        for name in ("tests", "scripts"):
+        for name in ("tests", "scripts", "examples"):
             shutil.copytree(
                 PROJECT_ROOT / name,
                 directory / name,

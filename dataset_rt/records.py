@@ -154,6 +154,18 @@ class CacheInput(NamedTuple):
     """Primitive metadata columns for this physical sample."""
 
 
+class SampleRef(NamedTuple):
+    """Physical identity of a record in one of a reader's caches."""
+
+    __module__ = "dataset_rt.api"
+
+    cache_id: int
+    """Persisted cache ID, or the cache position for legacy v2 manifests."""
+
+    sample_id: int
+    """Physical row in the cache."""
+
+
 class CachedSample(NamedTuple):
     """One sample emitted by `CachedDataset` iteration."""
 

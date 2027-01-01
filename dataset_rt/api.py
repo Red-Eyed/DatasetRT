@@ -31,6 +31,9 @@ from dataset_rt.config import (
 )
 from dataset_rt.config import Zstd as Zstd
 from dataset_rt.dataset import CachedDataset as CachedDataset
+from dataset_rt.keyed_dataset import KeyedDataset as KeyedDataset
+from dataset_rt.keyed_dataset import KeyedReader as KeyedReader
+from dataset_rt.keyed_dataset import KeySampler as KeySampler
 from dataset_rt.records import (
     AbsentManifestTarget as AbsentManifestTarget,
 )
@@ -88,6 +91,9 @@ from dataset_rt.records import (
 )
 from dataset_rt.records import (
     Result as Result,
+)
+from dataset_rt.records import (
+    SampleRef as SampleRef,
 )
 from dataset_rt.records import (
     SizedTorchIterableDataset as SizedTorchIterableDataset,

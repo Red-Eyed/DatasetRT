@@ -4,7 +4,7 @@ from typing import NamedTuple
 from typing_extensions import CapsuleType
 
 from dataset_rt.config import WriterConfig
-from dataset_rt.records import CacheSource
+from dataset_rt.records import CacheSource, SampleRef
 
 MetadataValue = bool | int | float | str
 
@@ -31,6 +31,9 @@ class CachedDataset:
     def get_item(
         self, cache_id: int, sample_id: int
     ) -> tuple[bytes, dict[str, MetadataValue], int, int]: ...
+    def get_items(
+        self, refs: Sequence[SampleRef], /
+    ) -> list[tuple[bytes, dict[str, MetadataValue], int, int]]: ...
     def set_epoch_len(self, epoch_len: int) -> None: ...
     def update_manifests(
         self, version: int

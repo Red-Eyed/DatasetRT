@@ -1,3 +1,13 @@
+"""Reuse preprocessed training data across machine learning experiments.
+
+DatasetRT stores serialized records and queryable metadata in immutable
+on-disk caches. It handles indexed reads and bounded prefetching while
+applications control decoding and how training examples are assembled.
+
+Find guides, the public API reference, and runnable examples at
+https://red-eyed.github.io/DatasetRT/.
+"""
+
 from dataset_rt.api import (
     AbsentManifestTarget,
     Brotli,
@@ -14,6 +24,9 @@ from dataset_rt.api import (
     CacheWriteSuccess,
     DatasetRuntime,
     Err,
+    KeyedDataset,
+    KeyedReader,
+    KeySampler,
     Lz4Fast,
     Lz4HC,
     ManifestUpdateEntry,
@@ -24,6 +37,7 @@ from dataset_rt.api import (
     ReaderConfig,
     RecordCompression,
     Result,
+    SampleRef,
     ShardCompression,
     SizedTorchIterableDataset,
     WriterConfig,
@@ -44,7 +58,11 @@ __all__ = [
     "CacheWriteSuccess",
     "CachedDataset",
     "CachedSample",
+    "SampleRef",
     "DatasetRuntime",
+    "KeyedDataset",
+    "KeyedReader",
+    "KeySampler",
     "ReaderConfig",
     "Lz4Fast",
     "Lz4HC",

@@ -21,6 +21,7 @@ struct LoadedResult {
 }
 
 pub enum EpochPlan {
+    Explicit(Vec<usize>),
     Mapped {
         snapshot: Arc<SamplingSnapshot>,
         sampler: Option<Box<EpochSampler>>,
@@ -43,6 +44,7 @@ impl EpochPlan {
     /// Return the number of samples the plan will emit without materializing physical order.
     fn len(&self) -> usize {
         match self {
+            Self::Explicit(indices) => indices.len(),
             Self::Mapped { len, .. } | Self::Sequential { len, .. } => *len,
             Self::Shuffled { sampler, .. } => sampler.len(),
         }
@@ -51,6 +53,7 @@ impl EpochPlan {
     /// Return the next physical sample without materializing an epoch-wide task list.
     fn next_physical_index(&mut self, sequence: usize) -> CacheResult<Option<usize>> {
         match self {
+            Self::Explicit(indices) => Ok(indices.get(sequence).copied()),
             Self::Mapped {
                 snapshot,
                 sampler,
@@ -280,6 +283,39 @@ fn load_planned_sample(
     let cache = caches
         .get(cache_index)
         .ok_or_else(|| CacheError::InvalidCache("cache id is out of range".to_string()))?;
+    load_resolved_sample(cache, sample_index, shard_readers)
+}
+
+/// Resolve a physical identity without consulting the active sampling state.
+pub fn resolve_sample_identity(
+    caches: &[LoadedCache],
+    cache_lookup: &std::collections::HashMap<u64, usize>,
+    cache_id: u64,
+    sample_id: u64,
+) -> CacheResult<(usize, usize)> {
+    let cache_index = cache_lookup
+        .get(&cache_id)
+        .copied()
+        .ok_or_else(|| CacheError::InvalidInput(format!("cache_id {cache_id} is out of range")))?;
+    let sample_index = usize::try_from(sample_id)
+        .map_err(|_| CacheError::InvalidInput(format!("sample_id {sample_id} is out of range")))?;
+    let cache = caches
+        .get(cache_index)
+        .ok_or_else(|| CacheError::InvalidInput(format!("cache_id {cache_id} is out of range")))?;
+    if sample_index >= cache.sample_count() {
+        return Err(CacheError::InvalidInput(format!(
+            "sample_id {sample_id} is out of range for cache_id {cache_id}"
+        )));
+    }
+    Ok((cache_index, sample_index))
+}
+
+/// Read one resolved sample through the worker's bounded shard-reader cache.
+fn load_resolved_sample(
+    cache: &LoadedCache,
+    sample_index: usize,
+    shard_readers: &mut ShardReaderCache,
+) -> CacheResult<LoadedSample> {
     let sample = cache.read_sample_with_cache(sample_index, shard_readers)?;
     Ok(LoadedSample {
         data: sample.data,
@@ -296,28 +332,13 @@ pub fn load_sample_by_identity(
     cache_id: u64,
     sample_id: u64,
 ) -> CacheResult<LoadedSample> {
-    let cache_index = cache_lookup
-        .get(&cache_id)
-        .copied()
-        .ok_or_else(|| CacheError::InvalidInput(format!("cache_id {cache_id} is out of range")))?;
-    let sample_index = usize::try_from(sample_id)
-        .map_err(|_| CacheError::InvalidInput(format!("sample_id {sample_id} is out of range")))?;
-    let cache = caches
-        .get(cache_index)
-        .ok_or_else(|| CacheError::InvalidInput(format!("cache_id {cache_id} is out of range")))?;
-    if sample_index >= cache.sample_count() {
-        return Err(CacheError::InvalidInput(format!(
-            "sample_id {sample_id} is out of range for cache_id {cache_id}"
-        )));
-    }
-    let sample = SHARD_READERS
-        .with(|readers| cache.read_sample_with_cache(sample_index, &mut readers.borrow_mut()))?;
-    Ok(LoadedSample {
-        data: sample.data,
-        metadata: sample.metadata,
-        cache_id: cache.cache_id,
-        sample_id: SampleId::from_position(sample_index)?,
-    })
+    let (cache_index, sample_index) =
+        resolve_sample_identity(caches, cache_lookup, cache_id, sample_id)?;
+    let cache = caches.get(cache_index).ok_or_else(|| {
+        CacheError::InvalidCache(format!("resolved cache_id {cache_id} is missing"))
+    })?;
+    SHARD_READERS
+        .with(|readers| load_resolved_sample(cache, sample_index, &mut readers.borrow_mut()))
 }
 
 /// Resolve a compact physical index into cache-local identity for sample materialization.

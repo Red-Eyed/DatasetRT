@@ -41,6 +41,24 @@ Or with pip:
 pip install dataset-rt
 ```
 
+## Choose an API for your training project
+
+| Task | Public entry point |
+| --- | --- |
+| Cache preprocessing results or reuse caches from named Python sources | `DatasetRuntime.from_cache_sources()` |
+| Open existing cache directories and iterate, filter, or weight stored samples | `DatasetRuntime.cached_dataset()` returns a `CachedDataset` |
+| Batch stored samples with DatasetRT's built-in sampling | `CachedDataset.to_torch_dataloader()` |
+| Build training examples from caller-defined keys, including grouped and dependent reads | `KeyedDataset(open_dataset).to_torch_dataloader(sampler=...)` |
+| Read known physical records directly | `CachedDataset.get_item(cache_id, sample_id)` or `get_items(refs)` with `SampleRef` values |
+
+The cache stores serialized bytes and metadata. Your training project supplies
+decoding and transforms. For custom sampling, each training rank supplies its
+sampler and each loading process opens readers through the factory.
+`help(dataset_rt)` gives the package purpose and documentation link.
+
+[Python API reference](https://red-eyed.github.io/DatasetRT/python-api/) ·
+[Runnable custom sampler examples](https://red-eyed.github.io/DatasetRT/pytorch-dataloader/#use-a-custom-sampler)
+
 ## Quickstart
 
 Define a data source as an iterable that packs each Python record with `pickle`

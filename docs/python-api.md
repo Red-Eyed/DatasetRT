@@ -426,6 +426,20 @@ Raises:
     TypeError: If either ID is not a plain integer.
     IndexError: If either ID is outside the loaded cache range.
 
+#### `CachedDataset.get_items(refs: Sequence[SampleRef]) -> list[CachedSample]`
+
+Read a finite group of physical samples in request order.
+
+Identical references produce repeated results. Empty input returns an
+empty list. Reads are independent of active metadata and sampling cursors.
+Rust validates the full group before it submits bounded read jobs.
+The returned list contains the entire group, so size each request for the
+memory available to the caller.
+
+Raises:
+    TypeError: If a reference is malformed or either ID is not a plain integer.
+    IndexError: If a reference contains an out-of-range or unknown ID.
+
 #### `CachedDataset.set_epoch_len(epoch_len: int) -> None`
 
 Set how many samples each future iterator emits before stopping.
@@ -717,6 +731,14 @@ Fields:
 - `cache_id: int`: Stored v3 cache identity, or the supplied cache-path position for legacy v2.
 - `sample_id: int`: Physical sample row within the source cache.
 
+### `SampleRef`
+
+Physical identity of a record in one of a reader's caches.
+
+Fields:
+- `cache_id: int`: Persisted cache ID, or the cache position for legacy v2 manifests.
+- `sample_id: int`: Physical row in the cache.
+
 ### `DatasetRuntime`
 
 Owner of the fixed Rust worker pool used by DatasetRT operations.
@@ -805,6 +827,40 @@ callers can audit partial success.
 Parallel execution follows `write_cache`'s process, timeout, ownership,
 initializer, and serialization contract. Successful paths preserve input source order,
 regardless of completion order; IDs come from v3 manifests or v2 positions.
+
+### `KeyedDataset`
+
+A dataset recipe that opens one process-local reader for caller-defined keys.
+
+#### `KeyedDataset.__init__(open_dataset: Callable[[DatasetRuntime], KeyedReader[K, T]])`
+
+Store the factory until a rank or worker needs to build an example.
+
+#### `KeyedDataset.to_torch_dataloader(*, sampler: KeySampler[K], batch_size: int = 1, num_workers: int | Literal['auto'] = 'auto', native_num_workers: int | Literal['auto'] = 'auto', drop_last: bool = False, pin_memory: bool = False, collate_fn: Callable[[list[T]], BatchT] | None = None) -> DataLoader[T]`
+
+Load caller-defined keys with process-local DatasetRT readers.
+
+The sampler yields a finite rank-local stream. Its length counts examples
+before batching. The caller owns rank partitioning and epoch changes.
+With loading workers, the factory and keys must be serializable under spawn.
+Each persistent worker calls the factory once with its own native runtime.
+With zero loading workers the factory runs in the training process.
+
+### `KeyedReader`
+
+A process-local reader that constructs one example from a typed key.
+
+### `KeySampler`
+
+A finite rank-local stream of keys and its example count.
+
+#### `KeySampler.__iter__() -> Iterator[K_co]`
+
+Yield keys in the order the training rank requests them.
+
+#### `KeySampler.__len__() -> int`
+
+Return the number of keys the sampler will yield.
 
 ### `ReaderConfig`
 

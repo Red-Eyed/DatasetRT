@@ -3,14 +3,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::Array;
-use pyo3::exceptions::PyIndexError;
+use pyo3::exceptions::{PyIndexError, PyMemoryError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyBytesMethods, PyCapsule, PyDict};
+use pyo3::types::{
+    PyBytes, PyBytesMethods, PyCapsule, PyDict, PyInt, PySequence, PySequenceMethods,
+};
 
 use crate::arrow_metadata::{import_selection, import_table, ArrowMetadata};
 use crate::channel::{bounded, Sender};
 use crate::dataset_runtime::PyDatasetRuntime;
-use crate::runtime::{load_sample_by_identity, EpochPlan, RuntimeIterator};
+use crate::runtime::{
+    load_sample_by_identity, resolve_sample_identity, EpochPlan, RuntimeIterator,
+};
 use crate::samples_metadata::{
     build_samples_metadata, extract_metadata_arrow, extract_metadata_ipc, write_metadata_ipc,
     write_samples_metadata_file, ActiveMetadataTable, WeightState,
@@ -143,6 +147,58 @@ impl PyCachedDataset {
                 error => error.into_py_err(),
             })?;
         sample_to_python(py, &self.inner.schema, &sample)
+    }
+
+    /// Validate the complete group before submitting bounded ordered reads.
+    #[pyo3(signature = (refs, /))]
+    fn get_items<'py>(
+        &self,
+        py: Python<'py>,
+        refs: &Bound<'py, PySequence>,
+    ) -> PyResult<Vec<PySampleTuple<'py>>> {
+        let count = refs.len()?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut indices = Vec::new();
+        indices.try_reserve_exact(count).map_err(|error| {
+            PyMemoryError::new_err(format!(
+                "cannot allocate {count} sample references: {error}"
+            ))
+        })?;
+        for position in 0..count {
+            let reference = refs.get_item(position)?;
+            let (cache_id, sample_id) = reference
+                .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()
+                .map_err(|_| {
+                    PyTypeError::new_err(format!("refs[{position}] must be a pair of IDs"))
+                })?;
+            let cache_id = extract_sample_ref_id(&cache_id, position, "cache_id")?;
+            let sample_id = extract_sample_ref_id(&sample_id, position, "sample_id")?;
+            let index =
+                self.inner
+                    .physical_index(cache_id, sample_id)
+                    .map_err(|error| match error {
+                        CacheError::InvalidInput(message) => {
+                            PyIndexError::new_err(format!("refs[{position}]: {message}"))
+                        }
+                        error => error.into_py_err(),
+                    })?;
+            indices.push(index);
+        }
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(count).map_err(|error| {
+            PyMemoryError::new_err(format!("cannot allocate {count} sample results: {error}"))
+        })?;
+        let mut reader = py
+            .detach(|| self.inner.start_plan(EpochPlan::Explicit(indices)))
+            .map_err(CacheError::into_py_err)?;
+        while let Some(sample) = py.detach(|| reader.next()) {
+            py.check_signals()?;
+            let sample = sample.map_err(CacheError::into_py_err)?;
+            samples.push(sample_to_python(py, &self.inner.schema, &sample)?);
+        }
+        Ok(samples)
     }
 
     /// Return Arrow IPC metadata for the current active sample table.
@@ -478,6 +534,11 @@ impl DatasetState {
 
     fn start_iterator(&self) -> CacheResult<RuntimeIterator> {
         let plan = self.epoch_plan()?;
+        self.start_plan(plan)
+    }
+
+    /// Start an already validated plan using the dataset's shared worker pool.
+    fn start_plan(&self, plan: EpochPlan) -> CacheResult<RuntimeIterator> {
         RuntimeIterator::start(
             Arc::clone(&self.pool),
             Arc::clone(&self.caches),
@@ -486,6 +547,18 @@ impl DatasetState {
             self.prefetch_size,
             self.num_workers,
         )
+    }
+
+    /// Resolve public IDs to the compact index used by the ordered worker scheduler.
+    fn physical_index(&self, cache_id: u64, sample_id: u64) -> CacheResult<usize> {
+        let (cache, sample) =
+            resolve_sample_identity(&self.caches, &self.cache_lookup, cache_id, sample_id)?;
+        self.cache_offsets
+            .get(cache)
+            .and_then(|start| start.checked_add(sample))
+            .ok_or_else(|| {
+                CacheError::InvalidCache(format!("missing offset for cache_id {cache_id}"))
+            })
     }
 
     /// Snapshot the active table and construct the epoch plan used by one iterator.
@@ -687,6 +760,18 @@ fn cache_offsets(caches: &[LoadedCache]) -> CacheResult<Vec<usize>> {
 
 type PySampleTuple<'py> = (Bound<'py, PyBytes>, Bound<'py, PyDict>, u64, u64);
 type ManifestUpdateTuple = (bool, Vec<(String, u64, String)>, Option<String>, String);
+
+/// Require plain unsigned Python integers and report the offending group position.
+fn extract_sample_ref_id(value: &Bound<'_, PyAny>, position: usize, field: &str) -> PyResult<u64> {
+    if !value.is_exact_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!(
+            "refs[{position}].{field} must be an integer"
+        )));
+    }
+    value.extract::<u64>().map_err(|_| {
+        PyIndexError::new_err(format!("refs[{position}].{field} {value} is out of range"))
+    })
+}
 
 /// Keep the Python boundary column-free: one bounded outcome record per cache directory.
 fn migration_entries(

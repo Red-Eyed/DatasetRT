@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 import polars as pl
 import pytest
 from pydantic import ValidationError
+from typing_extensions import override
 
 import dataset_rt.api as dataset_rt_api
 import dataset_rt.integrations.torch as torch_integration
@@ -20,6 +22,7 @@ from dataset_rt import (
     DatasetRuntime,
     NoCompression,
     ReaderConfig,
+    SampleRef,
     ShardCompression,
     WriterConfig,
     WriterProfilerConfig,
@@ -569,6 +572,103 @@ def test_get_item_does_not_advance_shuffled_draws(
 
     assert shuffled_five_dataset.get_item(FIVE_ID, 3).data == b"4"
     assert sample_indices(shuffled_five_dataset) == sample_indices(reference)
+
+
+def test_cached_dataset_requires_a_cache_path() -> None:
+    """Reject missing inputs before creating any cache read tasks."""
+    with pytest.raises(ValueError, match="requires at least one cache path"):
+        RUNTIME.cached_dataset([], reader_config=ReaderConfig(seed=9))
+
+
+def test_get_items_reads_ordered_groups_beyond_prefetch(tmp_path: Path) -> None:
+    """Repeated, sparse requests keep order across caches independently of active rows."""
+
+    class BulkSource:
+        def __init__(self, name: str, offset: int) -> None:
+            self.name = name
+            self.offset = offset
+
+        def __iter__(self) -> Iterator[CacheInput]:
+            """Stream numbered fixture records without retaining the population."""
+            for row in range(4_096):
+                yield CacheInput((self.offset + row).to_bytes(2, "little"), {"row": row})
+
+    paths = success_paths(
+        RUNTIME.write_cache(
+            [BulkSource("first", 0), BulkSource("second", 4_096)],
+            tmp_path,
+            writer_config=WriterConfig(show_progress=False),
+        )
+    )
+    dataset = RUNTIME.cached_dataset(
+        paths, reader_config=ReaderConfig(seed=9, shuffle=False, prefetch_size=2)
+    )
+    dataset.update_metadata(dataset.get_metadata().head(2))
+    refs = (
+        SampleRef(SECOND_ID, 4_095),
+        SampleRef(FIRST_ID, 2_048),
+        SampleRef(SECOND_ID, 0),
+        SampleRef(SECOND_ID, 4_095),
+    ) * 32
+
+    assert dataset.get_items(()) == []
+    samples = dataset.get_items(refs)
+    assert [(sample.cache_id, sample.sample_id) for sample in samples] == list(refs)
+    assert [int.from_bytes(sample.data, "little") for sample in samples] == [
+        8_191,
+        2_048,
+        4_096,
+        8_191,
+    ] * 32
+    assert [int.from_bytes(sample.data, "little") for sample in dataset] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("ref", "error_type", "message"),
+    [
+        (SampleRef(1, 0), IndexError, "cache_id 1"),
+        (SampleRef(FIVE_ID, 5), IndexError, "sample_id 5"),
+        (SampleRef(FIVE_ID, -1), IndexError, "sample_id -1"),
+        (SampleRef(1 << 64, 0), IndexError, "cache_id"),
+        (SampleRef(FIVE_ID, True), TypeError, "sample_id must be an integer"),
+        (SampleRef(FIVE_ID, cast("int", "0")), TypeError, "sample_id must be an integer"),
+        (cast("SampleRef", (0,)), TypeError, "must be a pair of IDs"),
+    ],
+)
+def test_get_items_preflights_group_and_preserves_shuffled_draws(
+    shuffled_five_dataset: dataset_rt_api.CachedDataset,
+    five_cache_paths: list[Path],
+    ref: SampleRef,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    """Late invalid references fail with position context and a valid retry succeeds."""
+    reference = RUNTIME.cached_dataset(
+        five_cache_paths, reader_config=ReaderConfig(seed=11, shuffle=True)
+    )
+    requested = SampleRef(FIVE_ID, 3)
+    with pytest.raises(error_type, match=rf"refs\[1\].*{message}"):
+        shuffled_five_dataset.get_items([requested, ref])
+    assert shuffled_five_dataset.get_items([requested]) == [
+        shuffled_five_dataset.get_item(*requested)
+    ]
+    assert sample_indices(shuffled_five_dataset) == sample_indices(reference)
+
+
+def test_get_items_reports_impossible_group_size(
+    tiny_dataset: dataset_rt_api.CachedDataset,
+) -> None:
+    """A sequence that overstates its capacity must raise rather than abort the process."""
+
+    class OversizedGroup(tuple[SampleRef, ...]):
+        @override
+        def __len__(self) -> int:
+            """Advertise a length that cannot fit in a native selection buffer."""
+            return sys.maxsize
+
+    with pytest.raises(MemoryError, match="cannot allocate .* sample references"):
+        tiny_dataset.get_items(OversizedGroup())
+    assert tiny_dataset.get_items([SampleRef(TINY_ID, 0)]) == [tiny_dataset.get_item(TINY_ID, 0)]
 
 
 def test_get_item_reads_sparse_samples_across_many_rows_and_caches(tmp_path: Path) -> None:
