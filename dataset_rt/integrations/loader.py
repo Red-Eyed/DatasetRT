@@ -6,10 +6,13 @@ import os
 import pickle
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
+from tempfile import gettempdir
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from dataset_rt._dataset_rt import _LoaderArtifacts
 from dataset_rt.integrations.loader_logging import loader_event
 from dataset_rt.integrations.loader_options import MAX_SAMPLE_BUDGET, LoaderOptions, ResolvedWorkers
 from dataset_rt.integrations.loading import (
@@ -22,8 +25,10 @@ from dataset_rt.integrations.loading import (
     worker_budgets,
 )
 from dataset_rt.reconstruction import (
-    ConstructionArtifacts,
+    DIRECTORY_PATH,
+    ORDER_NAME,
     DatasetConfiguration,
+    dump_configuration,
     load_configuration,
     load_metadata,
     prepare_row_order,
@@ -93,7 +98,7 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
         self.config_path = config_path
         self.verbose = verbose
         self.persistent_workers = persistent_workers
-        self._artifacts: ConstructionArtifacts | None = None
+        self._artifacts: _LoaderArtifacts | None = None
         self._state: PendingReader | EmptyPartition | LocalReader = PendingReader()
 
     def setup(self) -> None:
@@ -110,6 +115,8 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
             self._state = EmptyPartition(os.getpid())
             self._log_reader_event("reader_empty", recipe)
             return
+        if self._artifacts is None or get_worker_info() is not None:
+            self._artifacts = _LoaderArtifacts.open(self.config_path.parent)
         dataset = self._create_dataset(recipe)
         self._state = LocalReader(os.getpid(), dataset, iter(dataset))
         self._log_reader_event("reader_started", recipe)
@@ -157,7 +164,7 @@ class ReaderAdapter(IterableDataset[CachedSample | T], Generic[T]):
         from dataset_rt.dataset import CachedDataset
 
         config = load_configuration(self.config_path)
-        metadata = load_metadata(self.config_path, config)
+        metadata = None if config.metadata_file is None else load_metadata(self.config_path, config)
         config = config.model_copy(
             update={
                 "num_workers": self.native_num_workers,
@@ -322,13 +329,15 @@ def _prepare_adapter(
     sample_count: int,
     rank_samples: int,
     transform: Callable[[CachedSample], T] | None,
-    artifacts: ConstructionArtifacts,
+    artifacts: _LoaderArtifacts,
 ) -> ReaderAdapter[T]:
     """Publish immutable inputs and prepare compact worker plans without native reader setup."""
     revision = dataset._inner.metadata_revision()
-    config_path = dataset.dump_config(artifacts.directory)
-    config = load_configuration(config_path)
     partition = options.resolved_partition()
+    config_path = dump_configuration(
+        dataset, artifacts.directory, allow_original=artifacts.managed and partition == "replicate"
+    )
+    config = load_configuration(config_path)
     partitions = prepare_partitions(
         config,
         replica,
@@ -345,6 +354,8 @@ def _prepare_adapter(
             raise RuntimeError("shuffled partitions require a resolved seed")
         prepare_row_order(config_path, config.row_count, seed)
     prepare_sampling_snapshots(dataset, config_path, partitions, revision)
+    if artifacts.managed and options.shuffle and partition == "split":
+        (config_path.parent / ORDER_NAME).unlink()
     adapter = ReaderAdapter(
         replica,
         options.shuffle,
@@ -455,7 +466,8 @@ def make_dataloader(
                 "shuffle=True, or one active consumer."
             )
     resolved_seed = common_seed(replica, options.shuffle, options.resolved_seed())
-    artifacts = ConstructionArtifacts.create(work_dir)
+    root = Path(gettempdir()) if work_dir is None else DIRECTORY_PATH.validate_python(work_dir)
+    artifacts = _LoaderArtifacts.create(root, os.geteuid(), work_dir is None)
     try:
         adapter = _prepare_adapter(
             dataset,

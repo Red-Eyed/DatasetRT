@@ -10,6 +10,7 @@ mod channel;
 mod compression;
 mod dataset;
 mod dataset_runtime;
+mod loader_artifacts;
 mod runtime;
 mod samples_metadata;
 mod sampling;
@@ -50,5 +51,6 @@ fn _dataset_rt(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_cache, module)?)?;
     module.add_class::<PyDatasetRuntime>()?;
     module.add_class::<PyCachedDataset>()?;
+    module.add_class::<loader_artifacts::LoaderArtifacts>()?;
     Ok(())
 }

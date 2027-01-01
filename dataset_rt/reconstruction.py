@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-from dataclasses import dataclass
-from pathlib import Path
-from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -24,6 +20,8 @@ from pydantic import (
 from dataset_rt.config import ReaderConfig  # noqa: TC001 - Pydantic resolves this model at runtime.
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from dataset_rt.dataset import CachedDataset
     from dataset_rt.integrations.loading import WorkerPlan
 
@@ -45,32 +43,7 @@ class DatasetConfiguration(BaseModel):
     num_workers: PositiveInt
     epoch_len: PositiveInt
     row_count: PositiveInt
-    metadata_file: Literal["metadata.arrow"] = METADATA_NAME
-
-
-@dataclass
-class ConstructionArtifacts:
-    """Parent-owned export lifetime; forked children cannot delete parent artifacts."""
-
-    directory: Path
-    pid: int
-    temporary: bool
-
-    @classmethod
-    def create(cls, work_dir: DirectoryPath | None) -> ConstructionArtifacts:
-        """Isolate each loader export without overwriting another loader's snapshot."""
-        root = None if work_dir is None else DIRECTORY_PATH.validate_python(work_dir)
-        return cls(Path(mkdtemp(prefix="dataset-rt-", dir=root)), os.getpid(), work_dir is None)
-
-    def discard(self) -> None:
-        """Remove only this parent's newly allocated artifact directory."""
-        if self.pid == os.getpid():
-            shutil.rmtree(self.directory, ignore_errors=True)
-
-    def __del__(self) -> None:
-        """Keep caller-selected output; release managed output after its last parent owner."""
-        if self.temporary:
-            self.discard()
+    metadata_file: Literal["metadata.arrow"] | None = METADATA_NAME
 
 
 def metadata_ipc(table: pa.Table) -> bytes:
@@ -89,6 +62,8 @@ def load_configuration(path: FilePath) -> DatasetConfiguration:
 
 def load_metadata(path: FilePath, config: DatasetConfiguration) -> pa.Table:
     """Map immutable Arrow buffers shared across processes without decoding a private table."""
+    if config.metadata_file is None:
+        raise ValueError("dataset export requires an Arrow metadata snapshot")
     config_path = FILE_PATH.validate_python(path)
     metadata_path = FILE_PATH.validate_python(config_path.parent / config.metadata_file)
     with pa.memory_map(str(metadata_path), "r") as source:
@@ -191,7 +166,9 @@ def _sync_file(path: Path) -> None:
         os.fsync(stream.fileno())
 
 
-def dump_configuration(dataset: CachedDataset, path: DirectoryPath) -> FilePath:
+def dump_configuration(
+    dataset: CachedDataset, path: DirectoryPath, *, allow_original: bool = False
+) -> FilePath:
     """Publish config last in an exclusively owned directory; never overwrite an export."""
     directory = DIRECTORY_PATH.validate_python(path).resolve()
     config_path = directory / CONFIG_NAME
@@ -202,18 +179,23 @@ def dump_configuration(dataset: CachedDataset, path: DirectoryPath) -> FilePath:
     if any(target.exists() for target in targets):
         raise FileExistsError("dataset export already exists; choose an unused directory")
     try:
-        row_count = dataset._inner.export_metadata_arrow(str(pending_metadata))
+        row_count, exported = dataset._inner.export_metadata_arrow(
+            str(pending_metadata), allow_original
+        )
         config = DatasetConfiguration(
             cache_paths=tuple(cache.resolve() for cache in dataset._recipe.cache_paths),
             reader_config=dataset._recipe.reader_config,
             num_workers=dataset._runtime_num_workers,
             epoch_len=len(dataset),
             row_count=row_count,
+            metadata_file=METADATA_NAME if exported else None,
         )
-        _sync_file(pending_metadata)
+        if exported:
+            _sync_file(pending_metadata)
         pending_config.write_text(config.model_dump_json(indent=2), encoding="utf-8")
         _sync_file(pending_config)
-        pending_metadata.replace(metadata_path)
+        if exported:
+            pending_metadata.replace(metadata_path)
         pending_config.replace(config_path)
     except BaseException:
         for target in targets:

@@ -16,6 +16,7 @@ import pyarrow as pa
 import pytest
 from polars.testing import assert_frame_equal
 from pydantic import ValidationError
+from torch.utils.data import get_worker_info
 
 from dataset_rt import (
     CachedDataset,
@@ -26,7 +27,7 @@ from dataset_rt import (
     reconstruction,
 )
 from dataset_rt.config import WriterConfig
-from dataset_rt.integrations.loader import ReaderAdapter
+from dataset_rt.integrations.loader import LocalReader, ReaderAdapter
 from dataset_rt.integrations.loading import ReplicaIdentity, rank_budget
 from dataset_rt.metadata import arrow_metadata
 from dataset_rt.records import MetadataSnapshot
@@ -198,7 +199,9 @@ def test_failed_export_cleans_only_owned_files(
     assert tuple(directory.iterdir()) == (sentinel,)
 
 
-@pytest.mark.parametrize("corruption", ["metadata", "config", "rows", "version", "parquet"])
+@pytest.mark.parametrize(
+    "corruption", ["metadata", "config", "rows", "version", "parquet", "source"]
+)
 def test_broken_artifacts_fail_clearly(
     dataset: CachedDataset, tmp_path: Path, corruption: str
 ) -> None:
@@ -210,10 +213,11 @@ def test_broken_artifacts_fail_clearly(
         (directory / "metadata.arrow").unlink()
     elif corruption == "config":
         config.write_text("invalid", encoding="utf-8")
-    elif corruption == "parquet":
+    elif corruption in ("parquet", "source"):
         data = json.loads(config.read_bytes())
-        data["version"] = 1
-        data["metadata_file"] = "metadata.parquet"
+        if corruption == "parquet":
+            data["version"] = 1
+        data["metadata_file"] = "metadata.parquet" if corruption == "parquet" else None
         config.write_text(json.dumps(data), encoding="utf-8")
     else:
         data = json.loads(config.read_bytes())
@@ -267,6 +271,17 @@ def test_temporary_artifacts_follow_active_iterator(dataset: CachedDataset) -> N
     assert not directory.exists()
 
 
+def assert_worker_artifact_lease(worker_id: int) -> None:
+    """Verify Torch startup acquired a native lease before invoking user code."""
+    info = get_worker_info()
+    assert info is not None and info.id == worker_id
+    assert isinstance(info.dataset, ReaderAdapter)
+    artifacts = info.dataset._artifacts
+    assert artifacts is not None
+    assert not artifacts.managed
+    assert artifacts.directory == info.dataset.config_path.parent
+
+
 @pytest.mark.parametrize("context", ["fork", "spawn"])
 def test_temporary_artifacts_follow_worker_iterator(
     dataset: CachedDataset, context: Literal["fork", "spawn"]
@@ -278,6 +293,7 @@ def test_temporary_artifacts_follow_worker_iterator(
         multiprocessing_context=context,
         persistent_workers=True,
         collate_fn=collate,
+        worker_init_fn=assert_worker_artifact_lease,
         timeout=15,
     )
     assert isinstance(loader.dataset, ReaderAdapter)
@@ -366,8 +382,6 @@ def test_worker_setup_avoids_ipc_and_metadata_gather(
     )
     assert isinstance(loader.dataset, ReaderAdapter)
     loader.dataset.setup()
-    from dataset_rt.integrations.loader import LocalReader
-
     assert isinstance(loader.dataset._state, LocalReader)
     worker = loader.dataset._state.dataset
     snapshot = worker._reader_recipe().metadata
