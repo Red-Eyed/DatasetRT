@@ -25,6 +25,12 @@ jobs:
         run: |
           uv run --python 3.11 --locked --only-group docs scripts/sync_api_docs.py --check
           uv run --python 3.11 --locked --only-group docs mkdocs build --strict
+      - name: Stamp the Pages update banner
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > site/pages-revision.txt
+          site_path="/${GITHUB_REPOSITORY#*/}"
+          export PAGES_REFRESH_TAG="<script defer src=\"/assets/pages-refresh.js\" data-revision=\"$GITHUB_SHA\" data-revision-url=\"$site_path/pages-revision.txt\"></script>"
+          find site -type f -name '*.html' -exec perl -pi -e 's{</head>}{$ENV{PAGES_REFRESH_TAG}</head>}i' {} +
       - uses: actions/upload-pages-artifact@v4
         if: github.event_name != 'pull_request'
         with:
